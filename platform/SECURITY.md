@@ -9,15 +9,20 @@ Read alongside `PROJECT_ISOLATION.md`, which covers the cross-project case in de
 |---|---|---|
 | Operator ↔ dashboard | Firebase Auth session | Everything else |
 | Dashboard ↔ control plane | Cloud Run, private, ID token required | The public internet |
-| Control plane ↔ workers | Authenticated internal calls, project-scoped | — |
+| Control plane ↔ workers | Signed worker token **plus** an operator binding naming one application | Everything else |
+| Application ↔ application | Nothing | See `PROJECT_ISOLATION.md` |
 | Worker ↔ internet | Cloud NAT allowlist | Everything not on the list |
 | Project ↔ project | Nothing | See `PROJECT_ISOLATION.md` |
 | Agent ↔ platform | An unprivileged process in one sandbox | The scheduler, secrets, other projects |
 
-**Topology is unresolved.** The first foundation phase assumed a shared GCP project with a separate
-Firestore database; a review found that this is not an IAM boundary. Until the operator decides
-between the options in `docs/security-architecture-review-2026-12-13.md`, no project-scoped credential
-exists anywhere in this platform and no claim about cloud-level isolation is made here.
+**Topology is decided.** One managed application owns exactly one Firebase/Google Cloud project, and
+DEV AGENT MANAGER has its own, separate from the studio's. The platform does not create projects: the
+operator provisions and authorizes each one, and no `resourcemanager.projectCreator` or
+organization-administration permission exists anywhere in this repository. The studio's
+`creativoatwork-54e65` — Hosting, `/admindash`, production IAM — is out of scope and unmodified.
+
+The registry enforces the one-to-one rule today; the IAM independence of the projects themselves is
+M3 and is not claimed.
 
 The critical asymmetry: **the agent is inside the sandbox and is treated as hostile.** An agent is a
 language model driven by content from a repository that may itself be compromised. It is not a trusted
@@ -82,9 +87,13 @@ Four independent checks, and a request must pass all four:
    invoked. It compares the runtime's claim against configuration the runtime does not control: the
    project's root, whether the workspace is writable, and the egress allowlist. A violation suspends
    the task and records `security.denied`; the agent never runs.
+5. **Worker identity** — `WorkerAuthenticator` reconciles a signed token with an operator binding.
+   The project a worker acts for is derived from that pair, never from a request body, and the
+   dispatch surface has no parameter in which to name another application.
 
 Which of these is strongest depends on which one is hardest to lie to. The first three take values
-from the caller; the fourth compares the caller's claim against the operator's configuration.
+from the caller; the fourth compares the caller's claim against the operator's configuration; the
+fifth takes nothing from the caller at all.
 
 Client-side checks are convenience only. The dashboard's email gate hides a button; the server refuses
 the request. This mirrors the repository's existing stance that client-side authorization is not
@@ -125,6 +134,9 @@ decided to print.
 ## 7. Supply chain
 
 - The platform pins its dependencies and commits `package-lock.json`.
+- CI runs a dependency audit (high and above for runtime dependencies, critical for development
+  dependencies) and a secret scan over every tracked file under `platform/`. The secret scan is
+  self-tested: a planted AWS key makes it fail, which is how it is known not to be a no-op.
 - Managed projects install their own dependencies inside their own sandbox. That is the threat in T3,
   and it is confined rather than prevented.
 - The platform's own runtime images are built from a pinned base, rebuilt on a schedule, and scanned
@@ -134,7 +146,9 @@ decided to print.
 
 ## 8. Incident response
 
-1. **Contain.** Set `projects/<id>.status = 'quarantined'`. The scheduler stops selecting work for it.
+1. **Contain.** Quarantine the application. This is implemented: a cross-application job quarantines
+   the offending application and emits an alert, and a quarantined application receives no further
+   work. A manual quarantine is the same transition.
 2. **Stop the worker.** Stop the VM; do not merely kill the agent process.
 3. **Rotate.** This project's secrets, its GitHub installation, its worker service account.
 4. **Collect.** Export the project's event log. `security.denied` events name the principal, the
@@ -160,10 +174,16 @@ decided to print.
   trigger in `ROADMAP.md`.
 - **Model output is not trustworthy.** Every decision the platform makes is from a gate result, not
   from prose. A model cannot mark work complete by asserting it.
-- **This platform has not been penetration-tested.** It has 599 local tests plus 12 emulator tests,
-  including a 441-case isolation matrix, and zero hours of adversarial testing against a running
-  system. A unit test that a policy returns `false` is not the same as a firewall that drops a
-  packet, and the documents are careful to distinguish the two.
+- **This platform has not been penetration-tested.** It has 696 local tests plus 12 emulator tests,
+  including a 441-case isolation matrix and a set of identity and dispatch negatives, and zero hours
+  of adversarial testing against a running system. A test that the dispatcher refuses a foreign task
+  is not the same as a firewall that drops a packet, and the documents distinguish the two.
+- **The worker token is a shared-secret HMAC**, appropriate for a single platform controlling its own
+  workers and weaker than an instance identity token. M3 replaces it with GCE instance identity and
+  IAM; the contract does not change.
+- **Budgets cannot bound a provider that reports no usage.** A cost ceiling over unreported usage is
+  refused rather than silently unenforced, which means the practical control for CLI agents is the
+  duration ceiling, not the cost ceiling.
 
 ## 10. Disclosure
 

@@ -108,13 +108,22 @@ security   → openai     read-only   audit
 qa         → none       execute     deterministic tooling only
 ```
 
-Two structural properties, both asserted in `tests/router.test.ts`:
+Two structural properties, both asserted in `tests/agents.test.ts`:
 
 - **Independence.** `assertIndependentReview(implementer, reviewer)` throws if the providers match, or
   if the reviewer runs on no model. Three prompts to one model is not independent review; it is one
   opinion with three names.
 - **Sandbox consistency.** `assertSandboxMatchesRole` refuses a read-only role routed into a writing
   sandbox, so a configuration mistake is a startup error rather than a quietly over-privileged agent.
+
+Execution is not assumed either. `AgentRouter.resolve` asks each candidate executor whether it is
+reachable *now*; a role with nothing available fails with `provider-unavailable` and the task
+suspends, rather than silently substituting a weaker model. Every invocation is bounded by a timeout,
+and `RoutedAgentRunner` writes exactly one usage row per call — including failures — so a correction
+loop can be costed rather than guessed at.
+
+A provider that returns prose instead of the agreed JSON is a `provider-contract-violation` and is
+**not** retried: repeating the call only spends money to learn the same thing.
 
 ## 3. Agent context isolation
 

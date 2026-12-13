@@ -108,6 +108,8 @@ export interface AgentRequest {
   readonly role: AgentRole;
   readonly projectId: ProjectId;
   readonly taskId: TaskId;
+  /** The worker the phase executes on. Comes from the engine's configuration, not from a request. */
+  readonly workerId: WorkerId;
   readonly attempt: number;
   readonly workspace: WorkspaceRef;
   readonly prompt: AgentPrompt;

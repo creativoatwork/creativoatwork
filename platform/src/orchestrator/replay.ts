@@ -18,6 +18,7 @@ import {
   markReady,
   recordGate,
   releaseLease,
+  renewLease,
   requestCorrection,
   submitImplementation,
   succeed,
@@ -102,6 +103,15 @@ export function applyEvent(task: Task, event: DomainEvent): Task {
 
     case 'task.cancelled':
       return cancel(task, event.detail, event.at);
+
+    case 'lease.renewed':
+      return renewLease(task, {
+        workerId: event.workerId,
+        at: event.at,
+        // The event carries the new absolute expiry; recompute the TTL from it so the reducer does
+        // not depend on configuration the log did not record.
+        ttlMs: Date.parse(event.lease.expiresAt) - Date.parse(event.at),
+      });
 
     case 'lease.expired':
     case 'lease.released':

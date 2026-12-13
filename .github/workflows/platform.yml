@@ -1,0 +1,163 @@
+# CI for DEV AGENT MANAGER.
+#
+# Scope: `platform/` only. The studio website has no CI and this workflow does not change that —
+# nothing here builds, tests or deploys `src/`, `worker/` or the Firebase Hosting configuration.
+#
+# The `security-gate` job is the named check to require in branch protection for `main`:
+#
+#   Settings → Branches → Branch protection rules → main → Require status checks to pass
+#   → add "security-gate".
+#
+# Without that setting the gate is advisory. It is deliberately a separate job so the requirement is
+# a single check to enable rather than six to remember.
+#
+# Cloud-required isolation checks are not run here and are not represented as passing. The manifest
+# test fails if anyone marks them as locally enforced.
+
+name: platform
+
+on:
+  push:
+    branches: [dam-foundation, main]
+    paths:
+      - 'platform/**'
+      - '.github/workflows/platform.yml'
+  pull_request:
+    branches: [main, dam-foundation]
+    paths:
+      - 'platform/**'
+      - '.github/workflows/platform.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: platform
+
+jobs:
+  typecheck-and-test:
+    name: typecheck + unit + local integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: platform/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test
+
+  emulator:
+    name: firestore emulator integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: platform/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: npm ci
+      - run: npx --yes firebase-tools@latest --version
+      # The suite refuses to skip: without the emulator host it fails rather than passing quietly.
+      - run: npx --yes firebase-tools@latest emulators:exec --only firestore --config firebase.emulator.json --project demo-dam "npx vitest run --config vitest.emulator.config.ts"
+
+  dependency-check:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: platform/package-lock.json
+      - run: npm ci
+      # Runtime dependencies: high and above fails the build.
+      - run: npm audit --omit=dev --audit-level=high
+      # Development dependencies: critical only. A moderate advisory in a test runner is not a
+      # reason to block a merge, and treating it as one teaches people to ignore the gate.
+      - run: npm audit --audit-level=critical
+
+  secret-scan:
+    name: secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # No npm ci: the scan has no dependencies and should not be blocked by a registry outage.
+      - run: node scripts/scan-secrets.mjs
+
+  isolation-manifest:
+    name: isolation manifest integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: platform/package-lock.json
+      - run: npm ci
+      # Fails if a cloud-required check is described as enforced, or an exercised check points at a
+      # file that does not exist. This is the job that keeps the isolation claims honest.
+      - run: npx vitest run tests/isolation
+
+  build-verification:
+    name: platform build verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: platform/package-lock.json
+      - run: npm ci
+      # The platform is a TypeScript package with no bundler: `typecheck` is the build. This job
+      # re-runs it with `--noEmit` on its own so a green build is a separate, visible check.
+      - run: npx tsc -p tsconfig.json --noEmit
+      # The site must remain untouched by the platform. If this file grew a build dependency on
+      # platform/, the following assertion fails.
+      - name: the platform is outside the site build graph
+        working-directory: .
+        run: |
+          node -e "
+            const tsconfig = require('./tsconfig.app.json');
+            const included = tsconfig.include || [];
+            if (included.some((entry) => entry.includes('platform'))) {
+              console.error('tsconfig.app.json includes platform/ — the site build would compile it.');
+              process.exit(1);
+            }
+            console.log('site build graph does not include platform/.');
+          "
+
+  security-gate:
+    name: security-gate
+    runs-on: ubuntu-latest
+    needs:
+      - typecheck-and-test
+      - emulator
+      - dependency-check
+      - secret-scan
+      - isolation-manifest
+      - build-verification
+    steps:
+      - name: all mandatory checks passed
+        run: |
+          echo "Typecheck, unit tests, emulator integration, dependency audit, secret scan,"
+          echo "isolation manifest integrity and build verification all passed."

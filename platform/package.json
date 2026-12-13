@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "DEV AGENT MANAGER — autonomous multi-project development platform (see README.md)",
+  "description": "DEV AGENT MANAGER \u2014 autonomous multi-project development platform (see README.md)",
   "engines": {
     "node": ">=22.6.0"
   },
@@ -13,7 +13,9 @@
     "test:watch": "vitest",
     "test:emulator": "firebase emulators:exec --only firestore --config firebase.emulator.json --project demo-dam \"vitest run --config vitest.emulator.config.ts\"",
     "verify": "npm run typecheck && npm run test",
-    "verify:all": "npm run typecheck && npm run test && npm run test:emulator"
+    "verify:all": "npm run typecheck && npm run test && npm run test:emulator && npm run scan:secrets",
+    "scan:secrets": "node scripts/scan-secrets.mjs",
+    "security": "npm run scan:secrets && npm audit --omit=dev --audit-level=high"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

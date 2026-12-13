@@ -17,33 +17,40 @@ These are facts about the host repository, not preferences, and they shape every
 | Deploys are manual and hit a live studio site | The platform must be deployable without touching the site's Hosting release |
 | No CI, no linter, one build gate | The platform brings its own `npm run verify`, which is not wired into the site build |
 
-## 2. Where this runs
+## 2. Where this runs — decided
 
-The stated intention was a separate cloud control plane. The first foundation phase reused the
-existing `creativoatwork-54e65` project with a Firestore database named `dam`; **that decision is now
-under review and should not be relied on.**
+**One managed application owns exactly one Firebase project, which is also its Google Cloud
+project.** Two applications never share a project, even with separate databases, collections,
+service accounts, buckets, VMs or credentials inside it. The project is the isolation unit.
 
-The review found that a separate Firestore database is not an IAM boundary: Firestore IAM is
-project-scoped, the Admin SDK bypasses Security Rules, and any principal in the shared project can be
-granted rights over the studio's Hosting surface. Full comparison, options and recommendation:
-[`docs/security-architecture-review-2026-12-13.md`](./docs/security-architecture-review-2026-12-13.md).
+**DEV AGENT MANAGER has its own project**, separate from every managed application and from the
+studio's `creativoatwork-54e65`, which stays untouched: its Hosting configuration, `/admindash`,
+production IAM and production resources are not modified by anything in this repository.
 
-**Recommendation, pending operator sign-off: move DEV AGENT MANAGER to its own GCP project.** Nothing
-is provisioned either way, and M1 is deliberately topology-neutral — the Firestore adapter takes a
-database handle, not a project name — so the move costs one constructor argument and a set of
-`gcloud` commands.
+**The operator provisions and authorizes projects.** The platform holds no
+`resourcemanager.projectCreator`, no organization administration, and no billing authority. A
+controlled provisioning mechanism is designed in §10.3 and deliberately not granted in this phase:
+an autonomous platform that can create the boundaries it is contained by does not have boundaries.
 
-Until the decision is made:
+The earlier design — one shared project with a separate Firestore database — is rejected. A Firestore
+database is not an IAM boundary: Firestore IAM is project-scoped, the Admin SDK bypasses Security
+Rules, and project-level roles such as `roles/iam.serviceAccountUser` reach the other projects'
+surfaces. The comparison is in `docs/security-architecture-review-2026-12-13.md`.
 
-- No platform component acquires a project-scoped credential.
-- No service account, database, bucket, secret or network is created.
-- No document in this repository describes the platform as isolated at the project level.
+### 2.1 What the platform enforces, and what it cannot
 
-The four mitigations the earlier design relied on remain accurate as descriptions of what was
-planned, and insufficient as a boundary: a dedicated database, no Hosting authority for platform
-identities, Firestore access for the control plane only, and one secret per credential. The last two
-are still requirements under either topology; the first two become unnecessary in a dedicated
-project.
+| Rule | Enforced by | Status |
+|---|---|---|
+| One application per Firebase project | `application/registration.ts`, checked on register and on registry load | **implemented and tested** |
+| The platform's own project cannot be a managed application | same | **implemented and tested** |
+| A worker acts only for its bound application | signed token + operator binding, `worker/identity.ts` | **implemented and tested** |
+| A worker cannot claim, mutate or read another application's task | `dispatch/dispatcher.ts` | **implemented and tested** |
+| Separate IAM, secrets, disk, network per application | Google Cloud configuration | **cloud-required — M3** |
+| A project cannot read another project's database | IAM in separate projects | **cloud-required — M3** |
+
+The last two rows are the reason this document says "decided" rather than "done". The registry
+refuses a duplicate project today; whether the two projects are actually IAM-independent depends on
+infrastructure that does not exist yet.
 
 
 ## 3. Components
@@ -153,8 +160,13 @@ A second rule: **the dashboard imports `src/index.ts` and the ports only**. It n
 | — | `LocalGitRepository` — real git, branch and credential authorization | Local proof; the real push is M3 |
 | `SecretBroker` | `FileSecretBroker` — `inject`/`listNames` only, no value API | Local proof |
 | `ArtifactStore` | `FileArtifactStore` — project-prefixed refs, cross-project refusal | Local proof |
-| `AgentRunner` | none | M3 — the model CLIs are not wired yet |
-| `GitHubClient` | none | M2 |
+| `AgentExecutor` | `CommandAgentExecutor` — real subprocess, real timeout, JSON contract | Local proof; the binaries are `opencode`, `codex`, `claude` in M3 |
+| `AgentRunner` | `RoutedAgentRunner` — availability, budgets, timeouts, one ledger row per call | Implemented and tested |
+| `JobDispatcher` | `OrchestratingDispatcher` — identity-scoped claims, idempotent, containment on violation | Implemented and tested |
+| `ApplicationRegistry` | `InMemoryApplicationRegistry`, `FileApplicationRegistry` | Implemented; corruption-refusing |
+| `UsageLedger` | `InMemoryUsageLedger`, `FileUsageLedger` | Implemented |
+| `CheckpointStore` | `FileCheckpointStore` | Implemented |
+| `GitHubClient` | none | M3 |
 | `RuntimeProvider` | `ComputeEngineRuntime` | M3 |
 
 `FirestoreEventLog` is deliberately not exported from `src/index.ts`: importing it pulls in the
@@ -168,11 +180,18 @@ documents carry `projectId`.
 
 | Collection | Shape | Written by |
 |---|---|---|
-| `projects/{projectId}` | repo owner/name, stack profile, status (`active`/`paused`/`quarantined`), worker state, `createdAt`/`updatedAt` | Control plane; stack profile confirmed by operator |
+| `applications/{applicationId}` | name, **`cloudProjectId` (unique, one per application)**, repository, stack profile, operator authorization, status (`onboarding`/`active`/`paused`/`quarantined`/`archived`), revision | Registration only, by an operator authorization |
+| `workers/{workerId}` | the operator binding: `workerId → applicationId`, authorizedBy, authorizedAt | Provisioning, out of band |
 | `tasks/{taskId}` | read model of the task projection: state, attempt, milestone, blocker | Control plane (derived, rebuildable) |
 | `events/{id}` | `{id, seq, type, at, projectId, taskId, …payload}` — append-only; `id` is the caller's idempotency key | Control plane only |
 | `approvals/{id}` | action, resource, `approvedBy`, `at`, expiry | Operator, through the control plane |
 | `counters/events` | `{seq}` | Control plane, inside a transaction |
+| `usage/{usageId}` | one row per agent invocation: application, task, role, provider, model, tokens, duration, micro-USD cost, pricing version, usage source, outcome | Control plane, append-only |
+| `checkpoints/{seq}` | projection snapshot plus the `seq` it was taken at | Control plane, periodic |
+
+**Uniqueness of `cloudProjectId` is enforced twice.** In `registerApplication` for the write, and on
+load in `FileApplicationRegistry` for a hand-edited file. A store that accepted a duplicate would
+undo the one-to-one invariant at the next restart, silently.
 
 **Why a read model at all.** Tasks are projections of the event log; deriving them per dashboard query
 would mean replaying every event on every page load. `tasks/{taskId}` is a cache that can be deleted
@@ -235,7 +254,7 @@ token budget before unattended operation is enabled.
 | Trade | Chosen | Cost |
 |---|---|---|
 | VM per project vs. containers on one host | VM | ~$25–50/mo per active project |
-| Same GCP project vs. second project | Same project | Wider IAM blast radius; four mitigations in §2 |
+| Same GCP project vs. one project per application | One project per application | The operator provisions each one; the platform cannot create them |
 | Firestore as the log vs. a real log store | Firestore | ~1 append/s; no log-native retention |
 | One control-plane SA for Firestore vs. per-project | One | The control plane can read all platform data — inherent to being the scheduler |
 | Dashboard inside this repo vs. its own repo | This repo | One more surface in the studio's deploy unit, mitigated by a third Vite entry and a separate CSP block |
@@ -252,3 +271,73 @@ token budget before unattended operation is enabled.
   with network policies.
 - No multi-tenant SaaS concerns. This is a single operator's platform, and pretending otherwise
   would add authorization surface nobody has asked for.
+
+## 10. The orchestration layer (M2)
+
+The engine from M1 executes phases. M2 adds the layer above it: identity, dispatch, agents, budgets
+and checkpoints.
+
+### 10.1 Identity is the load-bearing part
+
+```
+worker token (HMAC)  ─┐
+                      ├─► AuthenticatedWorker { workerId, applicationId, cloudProjectId }
+operator binding     ─┘
+```
+
+Neither half is sufficient. A leaked signing key lets an attacker mint a token — but the binding,
+which lives in operator-controlled data, still names the application that worker serves. A
+hand-edited binding lets an operator point a worker elsewhere — but the token still will not verify
+for the old worker. `dispatcher.claim()` then derives the project from the identity, so no call in
+the dispatch surface accepts a project id at all.
+
+### 10.2 The dispatch contract
+
+A job is a projection of task state, not a row in a queue:
+
+```
+jobId = applicationId : taskId : attempt : phase
+```
+
+Re-claiming the same task in the same attempt therefore yields the same job, which is what makes
+dispatch idempotent across restarts without a queue table. A `requestId` is remembered additionally
+so a retried claim returns the same job rather than a different one.
+
+| Method | Scoped by | Refuses |
+|---|---|---|
+| `claim` | authenticated worker | unregistered or quarantined application; exhausted budget; a lease held elsewhere |
+| `run` | authenticated worker | a job minted for another application → containment |
+| `heartbeat` | authenticated worker | a task outside its application; a lease it does not hold |
+| `reportGate` | authenticated worker | a task outside its application |
+| `release` | authenticated worker | a task outside its application |
+
+**Containment.** A cross-application job is a confirmed isolation failure: the *offending*
+application is quarantined (durable, in the registry) and an alert is emitted. The target
+application is untouched — suspending it would let any worker deny service to any task.
+
+### 10.3 Controlled provisioning, designed but not granted
+
+The operator creates the project, enables Firebase and the APIs it needs, creates the worker service
+account, binds it to only that application's secrets, and provisions the worker with a token. The
+platform's role is to *verify*, not to create:
+
+1. `register` records the project id and refuses duplicates and the platform's own project.
+2. A verification step (M3) confirms the project exists, is not shared, and that the worker's
+   service account has no binding outside it.
+3. A provisioning request may be *proposed* by the platform as a document an operator applies. The
+   platform never holds the credential that would apply it.
+
+That is the mechanism the brief asks to be designed. It is not implemented, and no IAM permission
+for it exists.
+
+### 10.4 Budgets
+
+Per-application, per-task, per-agent and global limits on cost, tokens and duration, recorded in an
+append-only ledger with the pricing version on every row. Prices are configuration with a source;
+the default table is empty and an unpriced call is recorded as unpriced, not free. A configured cost
+ceiling over unpriced usage is refused rather than silently unenforced — see `budget/guard.ts`.
+
+### 10.5 Checkpoints
+
+A checkpoint is a projection plus the `seq` it covers. Recovery replays only the tail. It is a cache
+that can be deleted, and the test is equivalence: resume-from-checkpoint must equal full replay.

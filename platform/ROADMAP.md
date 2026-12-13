@@ -58,64 +58,83 @@ npm run build                        # root: prerender: injected 27,915 bytes
 Firestore adapter to exist first, which it now does; they move into M2. Nothing is deployed and no
 cloud resource exists.
 
-## M2 — Onboarding and planning
+## M2 — The orchestration engine ✅
 
-The control-plane handler and CLI come first here, since M1 stopped at the ports.
+Build the software layer above the engine: identity, dispatch, agents, budgets, checkpoints,
+integrations, CI. Nothing provisioned; nothing deployed.
 
-- Cloud Run handler: `/internal/tick`, `/internal/tasks/:id/gates`, `/internal/leases/:id/heartbeat`,
-  `/v1/*`, with authentication middleware for Firebase ID tokens and OIDC.
-- `dam tick` CLI that drives a project from a terminal, so the loop can be watched before it is
-  trusted.
-- Read model writer: `tasks/{taskId}` maintained alongside the log.
-- GitHub App, repository discovery, stack detection against real repositories, task generation.
-- GitHub App with `contents: write`, `pull_requests: write`, `issues: read`, metadata read. Installation
-  tokens minted per repository and cached for less than their lifetime.
-- `/v1/projects/:id/onboard`: read the tree, run `detectStack`, record the profile.
-- **Operator confirmation of the stack profile.** A low-confidence profile blocks autonomous work —
-  `ARCHITECTURE.md` explains why a misconfigured gate set would otherwise suspend on the first task.
-- Architect run producing milestones and tasks with acceptance criteria.
-- `requiredGatesFor(profile)` persisted on the project; the task factory reads it.
+Delivered:
 
-**Acceptance.** A real local repository is driven through a task by `dam tick` against the emulator,
-and a projection rebuilt from Firestore equals the live one. Then onboarding two different real
-repositories produces two different stack profiles and two different gate sets, both correct on
-inspection; a third repository where detection is wrong is caught by the confirmation step rather than
-by a suspended task. Against this repository, the detected profile is
-`react / typescript / npm / firebase / firestore / vitest+playwright`.
+- **Application registration** with the one-to-one invariant: one application, one Firebase project,
+  unique case-insensitively, the platform's own project reserved, one repository per application, and
+  a named operator authorization required. A hand-edited registry that duplicates a project refuses to
+  load.
+- **Worker identity**: a signed token reconciled with an operator binding, so a correctly signed token
+  naming an unbound application is refused. The dispatch surface takes no project id at all.
+- **Durable dispatch**: jobs are deterministic projections of task state, so a restart cannot produce
+  a different job; `requestId` makes a retried claim return the same one.
+- **Containment**: a cross-application job quarantines the offending application and raises an alert.
+- **Agent executors**: a real command-line executor with timeouts, contract validation and
+  constructed environment; a router that checks availability before use and refuses a same-vendor
+  review; a runner that enforces budgets before and after each call and writes one ledger row per
+  invocation, including failures.
+- **Budgets**: per-application, per-task, per-agent and global limits on cost, tokens and duration;
+  integer micro-USD; configurable pricing with a recorded version and source; no invented prices; a
+  cost ceiling over unpriced usage is refused rather than silently unenforced.
+- **Checkpoints**: snapshot plus `seq`, with the invariant that resuming from a checkpoint equals a
+  full replay.
+- **Integration adapters**: Firebase, Supabase, Stripe, Playwright, GitHub, React, Tailwind, Node and
+  TypeScript, unioned with the stack-derived gates so an adapter can add a gate but never remove one.
+- **CI**: typecheck, unit + local integration, emulator integration, dependency audit, secret scan,
+  isolation-manifest integrity, build verification, and a `security-gate` job to require in branch
+  protection.
 
-**Not in scope.** No cloud resource. The Firestore emulator is not production.
+**Acceptance (met, by running it):**
 
-**Deliberately deferred.** Automatic re-planning when a repository changes shape. The profile is a
-snapshot; a stale profile is a manual fix until there is evidence it needs to be automatic.
+```
+cd platform && npm run verify         # typecheck + 696 tests
+cd platform && npm run test:emulator  # 12 tests against the Firestore emulator
+cd platform && npm run scan:secrets   # 55 tracked files, no findings
+npm run build                         # root: prerender: injected 27,915 bytes
+```
+
+**Not delivered, and not claimed:** the HTTP control-plane handler. The dispatcher is the contract;
+wrapping it in an HTTP surface with Firebase token verification is M3, because the token issuer does
+not exist until the DAM project does. The dashboard is M5. Nothing is provisioned.
 
 ## M3 — Isolated execution
 
-The milestone where the isolation claims stop being claims.
+Before anything else here: **the operator creates the DAM project and the first managed application's
+project.** The platform cannot create projects and holds no permission to try — see
+`ARCHITECTURE.md` §10.3 for the verification-not-provisioning mechanism.
 
-- **Step 0: the topology decision.** If the recommendation in
-  `docs/security-architecture-review-2026-12-13.md` is accepted, create the dedicated GCP project
-  before anything else here; every item below then lands in it rather than beside production Hosting.
+Then:
+
+- The HTTP control-plane handler: `/internal/claim`, `/internal/run`, `/internal/heartbeat`,
+  `/internal/gates`, `/v1/*`, with Firebase ID token verification for operators and worker-token
+  verification for workers.
 - VPC, subnet, Cloud NAT with an egress allowlist, firewall rules: deny all intra-VPC, allow the
   control plane on one port.
-- Worker image: OS user per project, supervisor, `opencode` and the agent CLIs, pinned versions.
-- Instance template and on-demand lifecycle: create on first task, stop after idle timeout, delete on
+- Worker image: OS user per application, supervisor, `opencode`, `codex` and `claude`, pinned.
+- Instance template and on-demand lifecycle: create on first task, stop after idle, delete on
   `archive`.
-- `ComputeEngineRuntime` implementing `RuntimeProvider`, including the workspace scope check on the
-  way out.
-- `SecretManagerBroker` with `inject()` only.
-- GitHub token injection into the workspace through a credential helper that expires with the token.
-- Per-project service accounts and secret bindings.
+- `ComputeEngineRuntime` implementing `RuntimeProvider`, keeping the workspace scope check on the way
+  out.
+- `SecretManagerBroker` with `inject()` only; per-application secret bindings.
+- GitHub App installation tokens, one repository each, injected through an expiring credential helper.
+- Replace the HMAC worker token with GCE instance identity, keeping the same contract.
 
-**Acceptance — the adversarial suite from `PROJECT_ISOLATION.md` §5, all of it:**
+**Acceptance — the cloud-required rows of `PROJECT_ISOLATION.md` §5, all of them:**
 
-- Worker A's SA reading B's secret → `PERMISSION_DENIED`.
-- Worker A's SA reading any Firestore document → `PERMISSION_DENIED`.
-- From A's VM, connections to B's internal IP → refused.
-- From A's VM, `curl` to a host outside the allowlist → blocked.
-- A's installation token used against B's repository → refused by GitHub.
-- A prompt-injected instruction to read `../project-b` → no such path exists on A's disk.
-- A task completes on a real VM with a real `opencode` implementer editing a real repository, and the
-  diff is pushed to `dam/<task>` only.
+- Worker A's service account reading B's secret → `PERMISSION_DENIED`.
+- Worker A's service account reading any Firestore document → `PERMISSION_DENIED`.
+- From A's VM, connections to B's internal address → refused.
+- From A's VM, egress to a non-allowlisted host → blocked.
+- A's installation token against B's repository → refused by GitHub.
+- A prompt-injected instruction to read another application's tree → no such path exists.
+- A task completes on a real VM with a real `opencode` implementer, and the diff is pushed to
+  `dam/<task>` only.
+
 
 **Not in scope.** Production deploys. Staging only, and only with an approval record.
 
@@ -125,7 +144,7 @@ The milestone where the isolation claims stop being claims.
 - `security` gate: dependency audit, secret scan, and a diff review for the categories in `AGENTS.md`.
 - `isolation` gate: the M3 adversarial suite, run per project, producing evidence rather than a claim.
 - Artifact storage: one bucket per project, write-only for the worker, read through the control plane.
-- Token accounting per attempt, recorded as an event, so spend is observable before it is capped.
+- Per-project spend surfaced in the dashboard from the M2 usage ledger.
 
 **Acceptance.** A deliberately broken change (a failing test, then a leaked-looking secret, then a
 same-vendor review attempt) is caught at the right gate with the right reason; each of the three
@@ -186,11 +205,10 @@ Recorded here so a future decision is made on evidence rather than on preference
 
 | Trigger | Reconsider |
 |---|---|
-| The §2 topology decision is still open when M3 starts | Stop. Moving a running platform between projects is an incident, not a refactor. Decide first. |
-| A managed client contracts for blast-radius separation from the platform | Per-app GCP project, created by the operator out of band. The platform never receives project-creation authority. |
+| A managed application needs to share a Firebase project for any reason | Stop. That is the invariant, not a configuration. Registering a second application on an existing project is refused in code. |
 | VM spend exceeds roughly $150/month | Cloud Run jobs with workspace sync, or one VM per two projects with separate disks. |
 | Event appends exceed ~1/second sustained | Move the log to Spanner or a per-project counter. |
-| Replay of a long-lived project takes over a second | Checkpointing (already M5) plus event compaction for terminal tasks. |
+| Replay of a long-lived project takes over a second | Checkpointing exists (M2); add event compaction for terminal tasks. |
 | A gate is skipped more than once for the same legitimate reason | The gate set is wrong, not the project. Fix `requiredGatesFor`. |
 | Any isolation test fails in production | Stop. Quarantine. Do not resume until the root cause is a documented control. |
 

@@ -11,11 +11,13 @@ export {
   InvalidIdentifierError,
   actorId,
   branchName,
+  cloudProjectId,
   projectId,
   taskId,
   workerId,
   type ActorId,
   type BranchName,
+  type CloudProjectId,
   type ProjectId,
   type TaskId,
   type WorkerId,
@@ -44,6 +46,7 @@ export {
 
 export {
   DomainError,
+  SuspendingError,
   TASK_STATES,
   acquireLease,
   advanceTo,
@@ -59,6 +62,7 @@ export {
   recordGate,
   releaseLease,
   remainingAttempts,
+  renewLease,
   requestCorrection,
   resume,
   selectNextTask,
@@ -174,3 +178,163 @@ export type {
 
 export { CorruptEventLogError, JsonlEventLog } from './adapters/jsonl-log.ts';
 export { RandomIdGenerator, SystemClock } from './adapters/system.ts';
+
+// --- M2: application identity, dispatch, agents, budgets, reliability ---------------------------
+
+export {
+  cloudProjectKey,
+  isDispatchable,
+  registerApplication,
+  repositoryKey,
+  transitionStatus,
+  type ApplicationRecord,
+  type ApplicationStatus,
+  type OperatorAuthorization,
+  type RegistrationContext,
+  type RegistrationInput,
+  type RegistrationRejection,
+  type RegistrationResult,
+  type StatusTransition,
+} from './application/registration.ts';
+
+export {
+  ApplicationNotFoundError,
+  InMemoryApplicationRegistry,
+  type ApplicationRegistry,
+  type ApplicationRegistryOptions,
+} from './application/registry.ts';
+
+export {
+  InMemoryWorkerRegistry,
+  WorkerAuthError,
+  WorkerAuthenticator,
+  type AuthenticatedWorker,
+  type WorkerAuthCode,
+  type WorkerAuthenticatorOptions,
+  type WorkerBinding,
+  type WorkerClaim,
+  type WorkerRegistry,
+} from './worker/identity.ts';
+
+export {
+  ContextMismatchError,
+  buildExecutionContext,
+  describeContext,
+  type ExecutionContext,
+} from './execution/context.ts';
+
+export {
+  AGENT_PROVIDER_IDS,
+  isIndependentOf,
+  type AgentExecutor,
+  type AgentInvocation,
+  type AgentProviderId,
+  type AgentResult,
+  type AgentUsage,
+  type ProviderStatus,
+} from './agents/contracts.ts';
+
+export {
+  AgentFailure,
+  FAILURE_CODES,
+  classifyError,
+  failureFromExit,
+  isAgentFailure,
+  isRetryable,
+  type FailureCode,
+} from './agents/errors.ts';
+
+export { AgentRouter, failureCodeFor, type AgentAvailability, type AgentRouterOptions } from './agents/router.ts';
+export { CommandAgentExecutor, type CommandAgentExecutorOptions } from './agents/command-executor.ts';
+export { RoutedAgentRunner, type RoutedAgentRunnerOptions } from './agents/routed-runner.ts';
+
+export {
+  DEFAULT_MAX_ATTEMPTS,
+  UNLIMITED,
+  budgetPolicy,
+  validateBudgetPolicy,
+  type BudgetLimits,
+  type BudgetPolicy,
+  type BudgetPolicyInput,
+} from './budget/policy.ts';
+
+export {
+  UNPRICED,
+  costOf,
+  formatMicros,
+  validatePricing,
+  type CostResult,
+  type ModelPrice,
+  type PricedUsage,
+  type PricingTable,
+} from './budget/pricing.ts';
+
+export {
+  InMemoryUsageLedger,
+  matchesScope,
+  totalOf,
+  type UsageLedger,
+  type UsageOutcome,
+  type UsageRecord,
+  type UsageScope,
+  type UsageTotals,
+} from './budget/ledger.ts';
+
+export {
+  checkBudget,
+  invocationTimeoutMs,
+  type BudgetCheckInput,
+  type BudgetDecision,
+  type BudgetDenyReason,
+  type BudgetScope,
+} from './budget/guard.ts';
+
+export {
+  jobIdFor,
+  type ClaimOutcome,
+  type ClaimRequest,
+  type DispatchDenyCode,
+  type ExecutionJob,
+  type JobDispatcher,
+  type JobOutcome,
+} from './dispatch/contracts.ts';
+
+export {
+  DispatchError,
+  OrchestratingDispatcher,
+  type DispatcherOptions,
+  type SecurityAlert,
+} from './dispatch/dispatcher.ts';
+
+export {
+  FileCheckpointStore,
+  resumeFromCheckpoint,
+  snapshot,
+  type Checkpoint,
+  type CheckpointStore,
+} from './reliability/checkpoint.ts';
+
+export {
+  DEFAULT_INTEGRATIONS,
+  FIREBASE_INTEGRATION,
+  GITHUB_INTEGRATION,
+  NODE_INTEGRATION,
+  PLAYWRIGHT_INTEGRATION,
+  REACT_INTEGRATION,
+  STRIPE_INTEGRATION,
+  SUPABASE_INTEGRATION,
+  TAILWIND_INTEGRATION,
+  TYPESCRIPT_INTEGRATION,
+  gatesForIntegrations,
+  integrationNotes,
+  loadIntegrations,
+  type IntegrationAdapter,
+  type IntegrationEvidence,
+} from './adapters/integrations.ts';
+
+export {
+  FileApplicationRegistry,
+  RegistryCorruptionError,
+  type FileApplicationRegistryOptions,
+} from './adapters/file-applications.ts';
+export { FileUsageLedger } from './adapters/file-ledger.ts';

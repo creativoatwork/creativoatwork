@@ -22,87 +22,100 @@ platform/
                          GCP project topology: the finding, the options, the recommendation
   firestore.rules        denies every client read and write to the platform database
   src/domain/            pure: tasks, gates, policy, routing, stack detection
+  src/application/       registration and the one-application-one-project invariant
+  src/worker/            worker identity: signed token + operator binding
+  src/dispatch/          job contracts and the project-scoped dispatcher
+  src/agents/            executor contracts, router, command executor, routed runner
+  src/budget/            policy, pricing, ledger, guard
+  src/execution/         the per-application execution context
+  src/reliability/       checkpoints
   src/ports.ts           the seamed boundaries
   src/orchestrator/      events, replay, engine, workspace guard, retry
-  src/adapters/          JSONL and Firestore logs, local runtime, git, secrets, artifacts
-  tests/                 599 local tests (unit, integration, isolation)
+  src/adapters/          logs, runtime, git, secrets, artifacts, integrations, file stores
+  scripts/scan-secrets.mjs
+                         the self-tested secret scan CI runs
+  tests/                 696 local tests (unit, integration, isolation, identity, dispatch)
   tests/integration/emulator/
                          12 tests against the Firestore emulator, run separately
 ```
 
-## Status — M1 complete, nothing deployed
+## Status — M2 complete, nothing deployed
 
-The orchestration core is tested, and M1 proved it against real infrastructure **locally**. No cloud
-resource has been created, nothing has been deployed, and the GCP topology is an open decision.
+The orchestration engine exists and is tested. No cloud resource has been created and nothing has
+been deployed, because the projects it will run in do not exist yet.
 
 | Works | Does not work yet |
 |---|---|
-| Domain model: tasks, gates, policy, stack detection, model routing | Any cloud resource. Nothing is provisioned. |
-| Orchestration engine, one phase per tick, with a four-check sandbox guard | A GCE runtime adapter (no VM, no container) |
-| `JsonlEventLog` (fsynced, idempotent) and `FirestoreEventLog` (emulator-verified) | A GitHub App integration |
-| `LocalRuntime`: real directories, real gate processes, constructed environment | Agent runners that call OpenCode, Claude or Codex |
-| `LocalGitRepository`: real git, branch and credential refusals | The Cloud Run control-plane handler and `dam` CLI (now M2) |
-| `FileSecretBroker`, `FileArtifactStore` | The dashboard at `/devagentmanager` |
-| 599 local tests + 12 emulator tests, including a 441-case isolation matrix | CI: the suites are commands an operator runs |
+| Application registry: one application, one Firebase project, enforced on write **and** on load | Any cloud resource. Nothing is provisioned. |
+| Worker identity: signed token + operator binding, refusing a token that names an unbound application | The HTTP control-plane handler (needs the DAM project) |
+| Durable dispatch: deterministic job ids, idempotent claims, project-scoped selection | A GCE runtime adapter, and worker service accounts |
+| Containment: a cross-application job quarantines the offender and raises an alert | Real GitHub App installation tokens |
+| Agent routers and a real subprocess executor with timeouts and a wire contract | Real model CLIs wired to `opencode`, `codex`, `claude` |
+| Budgets: four scopes, integer micro-USD, configurable pricing, no invented prices | A dashboard at `/devagentmanager` |
+| Checkpoints, integration adapters, 696 tests, 12 emulator tests | CI has never actually run on GitHub |
 
-**Topology is under review.** The first phase assumed the studio's GCP project with a separate
-Firestore database. That is not an IAM boundary; see
-[`docs/security-architecture-review-2026-12-13.md`](./docs/security-architecture-review-2026-12-13.md),
-which recommends a dedicated project. Nothing in the code depends on the answer — the Firestore
-adapter takes a database handle, not a project name.
+**The architecture is decided.** One managed application owns one Firebase project, DAM has its own,
+and the operator provisions both; the platform verifies rather than creates. The registry refuses a
+duplicate project and refuses the platform's own. Whether two provisioned projects are truly
+IAM-independent is M3 and is not claimed — see `PROJECT_ISOLATION.md` §5, where every check carries a
+status.
 
 ## Run it
 
 ```bash
 cd platform
 npm install
-npm run verify        # typecheck + 599 tests: unit, local integration, isolation
+npm run verify        # typecheck + 696 tests: unit, local integration, isolation, identity, dispatch
 npm run test:emulator # 12 tests against the Firestore emulator (needs a JDK)
+npm run scan:secrets  # scans every tracked file under platform/
+npm run security      # secret scan + runtime dependency audit
 ```
 
 Requires Node 22.6+ (developed on Node 26), a JDK for the emulator, and `git` on PATH. The Firestore
-client is the only runtime dependency; everything else is development-time.
+client is the only runtime dependency.
 
-The emulator suite is separate on purpose: a test suite that silently needs Java and a twenty-second
-emulator boot is not one anybody runs before committing. It is also not skippable — if
-`FIRESTORE_EMULATOR_HOST` is absent those tests fail rather than passing quietly.
+Two things are deliberate: the emulator suite never skips (a missing `FIRESTORE_EMULATOR_HOST` fails
+it), and the secret scan is self-tested — a planted AWS key makes it exit 1, which is how it is known
+not to be scanning nothing.
 
 ## What the tests actually demonstrate
 
-Three layers, and the distinction matters when reading a claim that something "works".
+Four layers. The distinction matters when reading any claim that something "works".
 
-**Unit (`tests/*.test.ts`)** — the domain and the engine against test doubles:
+**Unit** — the domain and the engine against test doubles:
 
-- a task completes across six phases and the transition chain is continuous;
-- a rejected review produces a correction prompt naming the failed gate;
-- an exhausted retry budget suspends the task and an independent task proceeds;
-- an approval recorded by the implementer is refused, and one with no artifact does not pass;
-- the full isolation matrix: every principal × resource kind × action against another project, 441
-  cases, all denied;
-- idempotency: a store that commits and then fails to answer produces one event, not two, and a key
-  reused for a different event is refused rather than silently resolved.
+- a task completes across six phases; the transition chain is continuous;
+- a rejected review produces a correction prompt naming the failed gate; an approval recorded by the
+  implementer is refused; an approval with no artifact does not pass;
+- the full isolation matrix: 441 cases of principal × resource × action against another application,
+  all denied;
+- idempotency: a store that commits and then fails to answer produces one event, not two;
+- **one application, one Firebase project**: a duplicate is refused case-insensitively, the platform's
+  own project is refused, and a hand-edited registry that duplicates a project does not load;
+- **worker identity**: tampered payloads, foreign signatures, expired tokens, unbound workers, and a
+  correctly signed token naming an application the worker is not bound to;
+- **dispatch**: a worker sees only its own application's tasks, cannot mutate a foreign task, cannot
+  run a foreign job (and gets quarantined for trying), and re-claims idempotently;
+- **budgets**: integer arithmetic, unpriced usage is not free, and a cost ceiling over unpriced usage
+  is refused rather than silently unenforced;
+- **integrations**: adapters add gates but cannot remove `isolation`, `review` or `verification`.
 
-**Local integration (`tests/integration/*.test.ts`)** — real subprocesses, real git, real files:
+**Local integration** — real subprocesses, real git, real files:
 
-- a task completes with gate evidence naming the command and its real exit code, and suspends when a
-  gate genuinely fails;
-- a child process cannot see a variable that exists only in the parent's environment;
-- an injected secret reaches the gate process of its own project and no other;
-- a real repository gets a `dam/<task>` branch, a commit and a diff;
-- a credential for another repository, an expired credential, and a push to `main` are all refused
-  before anything reaches a transport;
-- the projection rebuilt from disk equals the live one, and every event was written exactly once.
+- a task completes with gate evidence naming the command and its real exit code;
+- a child process cannot see the parent's environment; an injected secret reaches only its own
+  application's gates;
+- a real repository gets a `dam/<task>` branch, a commit and a diff; a foreign credential, an expired
+  credential and a push to `main` are refused before any transport is touched;
+- checkpoint resume equals full replay;
+- the projection rebuilt from disk equals the live one, with every event written exactly once.
 
-**Emulator (`tests/integration/emulator/*.test.ts`)** — the Firestore adapter and the rules:
-
-- sequence allocation, ordered reads, idempotent retries and restart behaviour against a real
-  Firestore server;
-- every client read and write to the platform database returns `403`, verified with a document that
-  the Admin SDK really wrote.
+**Emulator** — the Firestore adapter and the rules: sequence allocation, ordered reads, idempotent
+retries, restarts, and every client read/write returning `403` with data present.
 
 **Not demonstrated at all:** kernel-level isolation, cloud IAM, network policy, real GitHub tokens,
-real model calls, and anything that requires a VM. `PROJECT_ISOLATION.md` §5 gives each check a status
-and `tests/isolation/manifest.ts` holds the same list as data.
+real model calls. `PROJECT_ISOLATION.md` §5 and `tests/isolation/manifest.ts` give each check a status,
+and a test fails if a `cloud-required` check is ever described as enforced.
 
 
 ## The one-sentence version of each document
@@ -120,8 +133,7 @@ and `tests/isolation/manifest.ts` holds the same list as data.
 - **ROADMAP.md** — seven milestones from this foundation to unattended operation, each with an
   acceptance criterion that can be checked rather than believed.
 - **docs/security-architecture-review-2026-12-13.md** — why a separate Firestore database is not an
-  IAM boundary, the three topology options compared, and the recommendation to move to a dedicated
-  GCP project.
+  IAM boundary, the three topology options compared, and why the recommendation became the rule.
 
 ## Relationship to the repository root
 

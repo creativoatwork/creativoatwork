@@ -16,6 +16,13 @@ export type TaskId = Brand<string, 'TaskId'>;
 export type ActorId = Brand<string, 'ActorId'>;
 export type WorkerId = Brand<string, 'WorkerId'>;
 export type BranchName = Brand<string, 'BranchName'>;
+/**
+ * A Firebase project id, which is also its Google Cloud project id — they are the same string.
+ *
+ * One managed application owns exactly one of these, and one of these belongs to exactly one
+ * application. `application/registration.ts` enforces it; nothing may infer it from a name.
+ */
+export type CloudProjectId = Brand<string, 'CloudProjectId'>;
 
 /** Ids appear in filesystem paths, queue keys and secret names, so the charset is closed. */
 const SAFE_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
@@ -53,6 +60,25 @@ export function actorId(raw: string): ActorId {
 
 export function workerId(raw: string): WorkerId {
   return checked('workerId', raw) as WorkerId;
+}
+
+/**
+ * Google Cloud project ids: 6–30 characters, lowercase letters, digits and hyphens, starting with a
+ * letter and not ending with a hyphen. Validated here because every isolation decision downstream
+ * compares this value, and a sloppy comparison is how two applications end up on one project.
+ */
+const CLOUD_PROJECT = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+
+export function cloudProjectId(raw: string): CloudProjectId {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!CLOUD_PROJECT.test(value)) {
+    throw new InvalidIdentifierError(
+      'cloudProjectId',
+      String(raw),
+      'must be a Google Cloud project id (6-30 chars, lowercase, starts with a letter)',
+    );
+  }
+  return value as CloudProjectId;
 }
 
 /**

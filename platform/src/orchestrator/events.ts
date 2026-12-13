@@ -70,6 +70,11 @@ export type DomainEvent =
       readonly detail: string;
     })
   | (Envelope & { readonly type: 'task.cancelled'; readonly detail: string })
+  | (Envelope & {
+      readonly type: 'lease.renewed';
+      readonly workerId: WorkerId;
+      readonly lease: Lease;
+    })
   | (Envelope & { readonly type: 'lease.expired'; readonly workerId: WorkerId })
   | (Envelope & { readonly type: 'lease.released'; readonly workerId: WorkerId })
   | (Envelope & {
@@ -95,6 +100,7 @@ export const EVENT_TYPES: readonly DomainEventType[] = [
   'task.succeeded',
   'task.suspended',
   'task.cancelled',
+  'lease.renewed',
   'lease.expired',
   'lease.released',
   'security.denied',

@@ -6,6 +6,52 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — One application, one Firebase project; the platform builds the orchestration engine
+
+**Decision.** Every managed application gets its own Firebase project, which is also its Google Cloud
+project, and two applications never share one — not with separate databases, collections, service
+accounts, buckets, VMs or credentials inside a shared project. DEV AGENT MANAGER has its own project.
+The operator provisions and authorizes projects; the platform holds no `resourcemanager.projectCreator`
+and no organization administration. M2 implements the orchestration layer on top of the M1 core.
+
+**Reasoning.** The previous design treated a separate Firestore database as an isolation boundary.
+It is not one: Firestore IAM is project-scoped, the Admin SDK bypasses Security Rules, and
+project-level roles such as `roles/iam.serviceAccountUser` and `roles/storage.admin` reach the other
+surfaces in a shared project. A boundary that exists because nobody has typed the wrong `gcloud`
+command is a policy, not a boundary. The project is the smallest unit Google enforces independently,
+so the project is the unit.
+
+**Provisioning is verification, not creation.** A platform that can create the boundaries it is
+contained by does not have boundaries. The operator creates the project, enables what it needs, creates
+the worker service account and binds it to that application's secrets; the platform *verifies* the
+result. `ARCHITECTURE.md` §10.3 describes the mechanism. No permission for it exists in this
+repository.
+
+**What M2 added, and the three decisions inside it.**
+
+1. **Identity is a token *plus* an operator binding.** Neither is sufficient alone: a leaked signing
+   key lets an attacker mint a token, but the binding still names the application that worker serves;
+   a hand-edited binding lets an operator point a worker elsewhere, but the token no longer verifies.
+   The dispatch surface takes no project id, so there is no parameter to abuse.
+2. **Containment targets the offender.** A cross-application job quarantines the *offending*
+   application and raises an alert. Suspending the target would let any worker deny service to any
+   task, which is a worse failure than the one being contained.
+3. **Budget ceilings that cannot be computed are refused.** A configured cost ceiling over
+   providers that report no usage is not silently unenforced; `guard.ts` denies with
+   `cost-unverifiable` and says what to configure instead. Prices are configuration with a version and
+   a source, and the default table is empty.
+
+**What this rules out.** No agent, adapter or worker may hold a project-creation credential. No
+document may describe cloud isolation as verified until it has been tested against two real,
+independently provisioned projects and workers. A shared Firebase project between two applications is
+refused in code, so it cannot be reached by configuration drift.
+
+**Verification.** `cd platform && npm run verify` (typecheck + 696 tests), `npm run test:emulator`
+(12 tests), `npm run scan:secrets` (55 files, no findings; self-tested with a planted key). Root
+`npm run build` still prints `prerender: injected 27,915 bytes`. Nothing provisioned, nothing deployed.
+
+---
+
 ## 2026-12-13 — The shared-project topology is reopened; M1 proves the ports locally
 
 **Decision.** Undo the assumption that one GCP project with a separate Firestore database is a

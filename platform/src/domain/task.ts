@@ -71,6 +71,23 @@ export interface Task {
   readonly updatedAt: string;
 }
 
+/**
+ * A failure that must suspend the task rather than earn another attempt.
+ *
+ * Provider outages and exhausted budgets are not defects in the work; retrying them spends money and
+ * attempts to discover something already known. Adapters throw this, the engine suspends, and the
+ * operator sees a blocker with a reason instead of three identical failures.
+ */
+export class SuspendingError extends Error {
+  constructor(
+    readonly reason: string,
+    readonly detail: string,
+  ) {
+    super(`${reason}: ${detail}`);
+    this.name = 'SuspendingError';
+  }
+}
+
 export class DomainError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -221,6 +238,27 @@ export function acquireLease(
   const lease: Lease = {
     workerId: input.workerId,
     acquiredAt: input.at,
+    expiresAt: new Date(Date.parse(input.at) + input.ttlMs).toISOString(),
+  };
+  return { ...task, lease, updatedAt: input.at };
+}
+
+/**
+ * Extends a lease. Only the worker holding it may renew it, so two workers cannot both believe they
+ * own the same task, and a stale worker cannot revive a lease someone else has taken.
+ */
+export function renewLease(
+  task: Task,
+  input: { readonly workerId: WorkerId; readonly at: string; readonly ttlMs: number },
+): Task {
+  if (task.lease === null || task.lease.workerId !== input.workerId) {
+    throw new DomainError(
+      'LEASE_NOT_HELD',
+      `Task ${task.id} is not leased to worker ${String(input.workerId)}.`,
+    );
+  }
+  const lease: Lease = {
+    ...task.lease,
     expiresAt: new Date(Date.parse(input.at) + input.ttlMs).toISOString(),
   };
   return { ...task, lease, updatedAt: input.at };

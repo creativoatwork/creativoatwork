@@ -29,6 +29,7 @@ import { RandomIdGenerator, SystemClock } from '../../src/adapters/system.ts';
 import { createProjectFixture } from '../support/fixtures.ts';
 import { IDS, ScriptedAgents, WORKER, workspaceRootFor, DEFAULT_WORKSPACE_HOSTS } from '../support/doubles.ts';
 import { CHECKS_BY_STATUS, ISOLATION_CHECKS } from './manifest.ts';
+import { Harness } from '../support/harness.ts';
 
 const ALPHA = projectId('proj-alpha');
 const BETA = projectId('proj-beta');
@@ -249,6 +250,48 @@ describe('agent context', () => {
     expect(prompts).not.toContain(String(BETA));
     // The prompt carries no filesystem path either: the workspace is the agent's cwd, not its data.
     expect(prompts).not.toContain(base);
+  });
+});
+
+describe('a dispatched job carries no foreign context', () => {
+  it('names only its own application, its own repository and its own workspace', async () => {
+    const harness = await Harness.create();
+    const alpha = await harness.register('alpha', 'alpha-app-prod', 'creativoatwork', 'alpha-repo');
+    const beta = await harness.register('beta', 'beta-app-prod', 'creativoatwork', 'beta-repo');
+    await harness.createTask(alpha);
+
+    const worker = await harness.workerFor(alpha);
+    const claim = await harness.dispatcher.claim(worker.worker, { requestId: 'r1' });
+    if (claim.kind !== 'claimed') throw new Error('expected a job');
+
+    const serialised = JSON.stringify(claim.job);
+    expect(serialised).not.toContain(String(beta.id));
+    expect(serialised).not.toContain('beta-app-prod');
+    expect(serialised).not.toContain('beta-repo');
+    expect(String(claim.job.applicationId)).toBe('alpha');
+    expect(String(claim.job.cloudProjectId)).toBe('alpha-app-prod');
+
+    // A job has exactly these fields. An allowlist is stronger than scanning for words: a field
+    // added later has to be justified here, and no credential can ride along unnoticed.
+    expect(Object.keys(claim.job).sort()).toEqual([
+      'acceptanceCriteria',
+      'applicationId',
+      'attempt',
+      'budget',
+      'cloudProjectId',
+      'egressAllowlist',
+      'jobId',
+      'leaseExpiresAt',
+      'maxAttempts',
+      'phase',
+      'requiredGates',
+      'taskId',
+      'workspaceRoot',
+    ]);
+
+    // The workspace root is the application's own.
+    expect(claim.job.workspaceRoot).toContain('alpha');
+    expect(claim.job.workspaceRoot).not.toContain('beta');
   });
 });
 

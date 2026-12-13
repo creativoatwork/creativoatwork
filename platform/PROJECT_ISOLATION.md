@@ -32,25 +32,28 @@ code does not control (VM, IAM, VPC). A single check is a single bug away from b
 | Logs or artifacts are world-readable within the project | Cross-project disclosure through an unrelated surface |
 | The control plane holds workspaces or secrets | One compromise reaches every project at once |
 
-## 3. The nine layers
+## 3. The layers, and which of them exist
 
-"Local proof" means a real adapter in this repository refuses the attempt and a test would fail if it
-stopped refusing. It does **not** mean a kernel, firewall or cloud IAM is enforcing anything.
+Two are now the load-bearing pair: **identity** decides what a worker may touch, and **compute**
+decides whether the operating system agrees.
 
-| # | Layer | Mechanism | Status |
-|---|---|---|---|
-| 1 | Compute | One Compute Engine VM per project; no shared kernel | Planned (M3) |
-| 2 | OS identity | Dedicated unprivileged user per project | Planned (M3) |
-| 3 | Filesystem | Own disk mounted at `/srv/dam/<projectId>`, nothing else | Local proof: `LocalRuntime` refuses an unregistered project and a repository outside the sandbox |
-| 4 | Cloud identity | `dam-worker-<project>` service account, bound only to its own secrets and bucket | Planned (M3) |
-| 5 | Network | No external IP; NAT egress allowlist; VPC rule denying all VM-to-VM traffic | Planned (M3). The allowlist *decision* is checked locally; there is no firewall. |
-| 6 | Credentials | GitHub App installation token per repository, ~1 hour lifetime | Local proof of the checks (credential scope, branch refusal); the App itself is M2 |
-| 7 | Secrets | One secret per credential; `inject`-only API with no way to read a value | Local proof: `FileSecretBroker` |
-| 8 | Data | One database, one principal; every client read and write denied | Rules emulator-verified; worker IAM is M3; the **project boundary is under review** (see `docs/security-architecture-review-2026-12-13.md`) |
-| 9 | Context | Every record carries `projectId`; prompts built from one project only | Implemented: `eventsForProject`, `replayProject` |
+"Local proof" means a real adapter or registry refuses the attempt and a test would fail if it
+stopped refusing. It does not mean a kernel, firewall or cloud IAM is enforcing anything.
 
-Layer 9 is the one closest to the agents, and therefore the one a model can be talked into attacking.
-It is also the only layer implemented entirely in the domain rather than in an adapter.
+| Layer | Mechanism | Status |
+|---|---|---|
+| Project | One application, one Firebase/Google Cloud project; DAM has its own | Registry enforces uniqueness — **local proof**. IAM independence is **cloud-required (M3)** |
+| Compute | One Compute Engine VM per application; no shared kernel | Planned (M3) |
+| OS identity | Dedicated unprivileged user per application | Planned (M3) |
+| Filesystem | Own disk mounted at `/srv/dam/<applicationId>` | Local proof: `LocalRuntime` refuses an unregistered application and a repository outside the sandbox |
+| Cloud identity | `dam-worker-<application>` service account bound only to its own secrets and bucket | Planned (M3) |
+| Network | No external IP; NAT egress allowlist; VPC rule denying VM-to-VM traffic | Planned (M3). The allowlist *decision* is checked locally; there is no firewall. |
+| Credentials | GitHub App installation token per repository, ~1 hour lifetime | Local proof of the checks; the App is M3 |
+| Secrets | One secret per credential; `inject`-only API with no way to read a value | Local proof: `FileSecretBroker` |
+| Data | One database, one principal; every client read and write denied | Rules emulator-verified; worker IAM is M3 |
+| **Identity** | Signed worker token + operator binding, checked before dispatch | **Local proof: `worker/identity.ts`, `dispatch/dispatcher.ts`** |
+| Context | Every record carries the application id; prompts and jobs built from one application only | Implemented: `eventsForProject`, `replayProject`, `tasksFor`, job allowlist test |
+
 
 ## 4. What is enforced in code now, and by what
 
@@ -88,41 +91,66 @@ Properties this gives, all asserted in `tests/policy.test.ts`:
 - **Deploys need a named second party.** `deploy` is denied without an approval record, and an agent
   cannot supply its own.
 
-### 4.2 The sandbox guard — `src/orchestrator/workspace-guard.ts`
+### 4.2 Worker identity and dispatch scoping — `src/worker/identity.ts`, `src/dispatch/dispatcher.ts`
 
-`WorkspaceRef` is a self-report from the runtime. A runtime adapter that resolves the wrong project —
-through a cache key bug, a stale container, or a lookup that fell through to a default — would hand an
-agent a shell in another project's tree, and the type system does not prevent a lie.
+This is the enforcement the brief asks for by name: *do not trust an agent-reported project
+identifier as proof of identity.*
 
-So the engine checks the claim against values the runtime does not control. Four checks, in order:
+A worker's application is derived from two things it cannot forge together:
+
+1. **A signed token** — HMAC-SHA256 over the payload. Editing the payload to name another
+   application breaks the signature.
+2. **An operator binding** — `workerId → applicationId`, recorded at provisioning time. A *correctly
+   signed* token that names an application the worker is not bound to is refused
+   (`WORKER_APPLICATION_MISMATCH`).
+
+The second check is the one that survives a leaked signing key, because the binding is data an agent
+never touches.
+
+The dispatch surface then takes no application id at all. Its methods accept an
+`AuthenticatedWorker`, filter the projection by the project that identity carries, and prove ownership
+before mutating anything:
+
+| Attempt | Result |
+|---|---|
+| Claim work for another application | that application's tasks are not in the filtered projection → `no-work` |
+| Run a job minted for another application | `isolation-violation`, offending application quarantined, alert emitted |
+| Heartbeat / report a gate for / release a foreign task | `DispatchError`, nothing mutated |
+| Claim for a quarantined application | `application-not-dispatchable` |
+
+**Containment is targeted, not reflexive.** The *offending* application is quarantined, which stops
+every execution it had in flight. The target is untouched: suspending the target would let any worker
+deny service to any task, which is a worse failure than the one being contained.
+
+### 4.3 The sandbox guard — `src/orchestrator/workspace-guard.ts`
+
+`WorkspaceRef` is a self-report from the runtime. An adapter that resolves the wrong project —
+through a cache key bug, a stale container, or a lookup that fell through to a default — would hand
+an agent a shell in another application's tree, and the type system does not prevent a lie.
+
+So the engine checks the claim against values the runtime does not control:
 
 | Check | Deny reason | Test |
 |---|---|---|
-| The workspace reports the same project | `cross-project` | `tests/engine.test.ts` |
-| The workspace path is inside the operator's root for that project | `workspace-outside-root` | `tests/engine.test.ts` |
+| The workspace reports the same application | `cross-project` | `tests/engine.test.ts` |
+| The path is inside the operator's root for that application | `workspace-outside-root` | `tests/engine.test.ts` |
 | A write-capable role was not handed a read-only workspace | `workspace-not-writable` | `tests/engine.test.ts` |
 | Declared egress is inside the platform allowlist | `egress-host-not-allowlisted` | `tests/engine.test.ts` |
 
-Path containment uses `path.relative`, not a string prefix, because `/srv/dam/proj-alpha-evil` starts
-with `/srv/dam/proj-alpha`. There is a test for exactly that.
+Path containment uses `path.relative`, not a string prefix, because `/srv/dam/alpha-evil` starts with
+`/srv/dam/alpha`. There is a test for exactly that.
 
 On a violation the engine appends `security.denied`, suspends the task with `isolation-violation`, and
-**returns before an agent is invoked**. A violation while opening the *reviewer's* read-only sandbox
+returns before an agent is invoked. A violation while opening the *reviewer's* read-only sandbox
 suspends the task too, rather than retrying the same broken claim.
 
-**This replaced a check that could never fire.** The earlier guard asked the policy matrix whether the
-developer role may write a workspace, which is always true, and therefore denied nothing. It is
-deleted, not kept as decoration. `.ai/backlog.md` recorded it as an open defect; this is the fix.
+This replaced a check that could never fire: the earlier guard asked the policy matrix whether a
+developer may write its own workspace, which is always true. It is deleted, not kept as decoration.
 
-### 4.3 Branch authorization — `src/ids.ts`
 
-Agents may only push to `dam/…` branches, and this is a type-level constraint: `BranchName` cannot be
-constructed from `main`, `master` or `production`. An agent that decides to commit to `main` fails at
-construction, not in production. The corresponding GitHub App permission is `contents: write` on one
-repository with no branch-protection bypass, so the server-side rule holds even if the client code is
-bypassed.
+### 4.4 Branch authorization — `src/ids.ts`
 
-### 4.4 Truthfulness of evidence
+### 4.5 Truthfulness of evidence
 
 Not isolation in the classic sense, but the same instinct: an agent reporting success it did not
 achieve is a project-integrity failure. A gate passes only if `evidence.executed` is true, and an
@@ -158,6 +186,16 @@ against the Firestore emulator. **cloud** = cannot be exercised here and is not 
 | Artifact reference minted for A resolved as B | `ArtifactScopeError` | **local** |
 | Artifact name with path traversal | refusal | **local** |
 | One project's events replayed as another's | filter excludes them | **local** |
+| Register a second application on an existing Firebase project | `duplicate-cloud-project` | **local** |
+| Register an application on the platform’s own project | `reserved-cloud-project` | **local** |
+| Hand-edit the registry to duplicate a project | registry refuses to load | **local** |
+| Present a tampered or foreign-signed worker token | `WORKER_TOKEN_INVALID` | **local** |
+| Present a valid token naming an unbound application | `WORKER_APPLICATION_MISMATCH` | **local** |
+| Run a job minted for another application | `isolation-violation` + quarantine + alert | **local** |
+| Heartbeat or report a gate on a foreign task | `DispatchError` | **local** |
+| Retrieve another application’s tasks | projection is filtered by identity | **local** |
+| Read a dispatched job for foreign identifiers or credentials | field allowlist test | **local** |
+| Keep invoking an agent after the task budget is spent | pre-call refusal, no further spend | **local** |
 | Client reads or writes the platform database | `403` | **emulator** |
 | Worker SA reads any Firestore document | `PERMISSION_DENIED` | **cloud** (M3) |
 | Worker SA reads another project's secret | `PERMISSION_DENIED` | **cloud** (M3) |
@@ -174,38 +212,47 @@ would be false.
 
 ## 6. Detection, suspension, alerting
 
-An isolation failure is not a warning.
+An isolation failure is not a warning. What is implemented and what is not:
 
-1. **Suspension.** The affected execution stops immediately: the task is suspended with reason
-   `isolation-violation` or `workspace-scope-violation`, its lease is released, and no further agent
-   is invoked for it.
-2. **Quarantine.** A `security.denied` event on project A sets `projects/A.status = 'quarantined'`,
-   which the scheduler refuses to select work for.
-3. **Alert.** The event is written to Cloud Logging with severity `CRITICAL` and a filter-driven
-   alerting policy notifies the operator. Alerting is configured in M6; until then the event is only
-   visible in the log, and that is stated rather than assumed.
-4. **Revocation runbook.** Rotate the affected project's secrets, revoke its GitHub installation,
-   recreate its VM service account, then review the event log for other projects' ids appearing in
-   A's `security.denied` events.
-5. **No silent recovery.** A quarantined project does not resume automatically, even if the next tick
-   would succeed.
+| Step | Mechanism | Status |
+|---|---|---|
+| Suspend the execution | task suspended with `isolation-violation`; no further agent invoked | **implemented** |
+| Quarantine the offending application | `applications.transition(id, 'quarantine')`; dispatch refuses it afterwards | **implemented** for cross-application jobs |
+| Raise an alert | `onSecurityAlert` callback in the dispatcher | **implemented as a callback**; the production sink and Cloud Monitoring policy are M6 |
+| Revoke credentials | rotate secrets, revoke the GitHub installation, recreate the worker SA | runbook only |
+| No silent recovery | a quarantined application never resumes autonomously; activation is an operator transition | **implemented** |
+
+Two deliberate choices:
+
+- **The offending application is quarantined, not the target.** The target was not affected, and
+  letting any worker suspend any task would make every task a denial-of-service target.
+- **The alert is a callback, not a claim of paging.** Until M6 wires it to Cloud Monitoring, an alert
+  is a function call an operator's composition root receives. It is not a page, and this document does
+  not say it is.
 
 ## 7. Known gaps
 
 Recorded so a later session does not mistake them for oversights, and so nobody describes this
 platform as more isolated than it is.
 
-- **Layers 1, 2, 4, 5, 6 and the worker half of 8 do not exist.** They are plans. Nothing has run on
-  a VM, and no cloud resource has been created.
+- **Compute, OS identity, cloud identity, network and worker IAM do not exist.** They are plans.
+  Nothing has run on a VM, and no cloud resource has been created. Today's identity layer decides
+  what the platform hands out; it does not constrain what the operating system would allow.
 - **The local evidence is adapter-level.** `LocalRuntime` runs as the operator's user and there is no
   kernel boundary. What it proves is that the platform refuses to *hand* an agent the wrong thing —
   the decision the VM will enforce, tested before the VM exists.
 - **The Firestore rules are emulator-verified, not deployed.** `firestore.rules` denies every client
   read and write and `tests/integration/emulator/firestore-rules.test.ts` proves it against the
   emulator with data present. No rule set has been deployed anywhere.
-- **The project boundary is under review.** A separate Firestore database is not an IAM boundary; see
-  `docs/security-architecture-review-2026-12-13.md`. Until that decision is made, any claim about
-  project-level isolation in the cloud is unsupported.
+- **The project boundary is decided but not yet real.** One application, one Firebase project is
+  enforced in the registry and tested. Whether two provisioned projects are actually IAM-independent
+  has not been tested, because neither project exists.
+- **The worker token is a shared-secret HMAC.** A leaked signing key lets an attacker mint tokens;
+  the operator binding blocks the ones that name another application, and M3 replaces the token with
+  GCE instance identity.
+- **Budgets cannot bound a provider that reports no usage**, so the effective control for CLI agents
+  is the duration ceiling. A configured cost ceiling over unreported usage is refused rather than
+  silently unenforced.
 - **The control plane is a single trust domain for orchestration metadata.** It can read every
   project's task history. It cannot read workspaces or secrets, by design.
 - **Prompt-level isolation is not the boundary.** Instructions in `AGENTS.md` reduce the chance an

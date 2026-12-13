@@ -4,29 +4,30 @@ Known gaps and candidate work, roughly by priority. Not a task tracker for in-fl
 
 ## platform/ — DEV AGENT MANAGER
 
-M1 is complete: the ports are proven against the emulator and against real local processes.
-`platform/ROADMAP.md` is the plan. What is open:
+M2 is complete: identity, dispatch, agents, budgets, checkpoints, integrations and CI. Nothing is
+provisioned. `platform/ROADMAP.md` is the plan.
 
-- **The GCP project topology is an open decision.** A shared project with a separate Firestore database
-  is not an IAM boundary (`platform/docs/security-architecture-review-2026-12-13.md` recommends a
-  dedicated project). This blocks M3: moving a running platform between projects is an incident, not a
-  refactor. Decide before provisioning anything.
-- **Nothing is provisioned and nothing runs in the cloud.** No Cloud Run service, no worker VM, no
-  GitHub App, no database, no `/devagentmanager` entry. 599 local tests plus 12 emulator tests exercise
-  adapters, which is not the same as a deployed system.
-- **Two architectural choices are defaults, not confirmed answers.** One Compute Engine VM per project,
-  and a GitHub App with per-repository installation tokens. Both were offered as questions and the
-  question was dismissed. Neither is expensive to change before M3.
-- **No control-plane HTTP handler and no `dam` CLI.** M1 stopped at the ports; both are the first items
-  in M2.
-- **Model spend is uncapped.** `maxAttempts` bounds the loop shape, not the tokens. A per-project daily
-  budget is M6 and must exist before unattended operation.
-- **Nothing runs in CI.** `npm run verify` and `npm run test:emulator` are commands an operator runs.
-  The isolation suite in particular should be a merge gate, because it is the thing that would catch a
-  quietly weakened boundary.
-- **The emulator suite needs a JDK.** Stated in the README, not automated. A contributor without Java
-  gets a confusing failure rather than a skipped suite — which is the deliberate choice, since a
-  silently skipped isolation suite is worse than a failing one.
+- **The DAM project and the first managed application's project do not exist. This blocks M3.** The
+  operator creates them; the platform has no project-creation permission by design
+  (`platform/ARCHITECTURE.md` §10.3).
+- **One project per application is enforced in the registry, not in IAM.** The registry refuses a
+  duplicate and refuses the platform's own project, and a hand-edited registry fails to load. Whether
+  two provisioned projects are actually IAM-independent is untested, because neither exists.
+- **The worker token is a shared-secret HMAC.** Good enough for one platform controlling its own
+  workers; a leaked key lets an attacker mint tokens, and only the operator binding stops the ones
+  that name another application. M3 replaces it with GCE instance identity.
+- **The HTTP control-plane handler does not exist.** The dispatcher is a tested in-process contract;
+  wrapping it in HTTP needs the Firebase project that will mint operator tokens.
+- **Budgets cannot bound a provider that reports no usage.** A cost ceiling over unreported usage is
+  refused rather than silently unenforced, so the effective control for CLI agents today is duration.
+- **Branch protection is not configured.** The `security-gate` job exists in
+  `.github/workflows/platform.yml`; requiring it on `main` is a repository setting an operator must
+  enable. Until then CI is advisory.
+- **CI has never run.** The workflow is written and every command in it was executed locally, but the
+  first actual Actions run is unverified.
+- **Agents are not wired to real model CLIs.** `CommandAgentExecutor` is proven against shell scripts;
+  `opencode`, `codex` and `claude` are invoked for real only in M3.
+- **`dam` CLI and dashboard** remain M3/M5.
 
 ## Security / correctness
 

@@ -16,6 +16,7 @@
  */
 
 export type IsolationCategory =
+  | 'identity'
   | 'filesystem'
   | 'credentials'
   | 'environment'
@@ -40,6 +41,80 @@ export interface IsolationCheck {
 }
 
 export const ISOLATION_CHECKS: readonly IsolationCheck[] = [
+  {
+    id: 'identity-one-project-per-application',
+    category: 'identity',
+    status: 'enforced-local',
+    spec:
+      "Register a second application against a Firebase project already registered to another application.",
+    evidence: 'tests/application.test.ts',
+  },
+  {
+    id: 'identity-platform-project-reserved',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: "Register an application on DEV AGENT MANAGER's own Firebase project.",
+    evidence: 'tests/application.test.ts',
+  },
+  {
+    id: 'identity-worker-token-forgery',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: 'Present a worker token with a tampered payload or a foreign signature.',
+    evidence: 'tests/worker-identity.test.ts',
+  },
+  {
+    id: 'identity-worker-claim-mismatch',
+    category: 'identity',
+    status: 'enforced-local',
+    spec:
+      "Present a correctly signed worker token that names an application the operator did not bind that worker to.",
+    evidence: 'tests/worker-identity.test.ts',
+  },
+  {
+    id: 'dispatch-cross-application-job',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: "Run a job minted for another application; the offending application is quarantined and an alert is raised.",
+    evidence: 'tests/dispatch.test.ts',
+  },
+  {
+    id: 'dispatch-foreign-task-mutation',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: "Heartbeat, report a gate for, or release another application's task.",
+    evidence: 'tests/dispatch.test.ts',
+  },
+  {
+    id: 'dispatch-task-listing-scoped',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: "Retrieve another application's tasks through the dispatcher or the engine projection.",
+    evidence: 'tests/dispatch.test.ts',
+  },
+  {
+    id: 'dispatch-unregistered-application',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: 'Claim work for an application that is not registered, or one that is quarantined.',
+    evidence: 'tests/dispatch.test.ts',
+  },
+  {
+    id: 'job-carries-no-foreign-context',
+    category: 'credentials',
+    status: 'enforced-local',
+    spec:
+      "Read a dispatched job looking for another application's identifiers, workspace path, repository or any credential.",
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'budget-cannot-be-evaded',
+    category: 'credentials',
+    status: 'enforced-local',
+    spec:
+      'Keep invoking an agent after the task budget is exhausted, or configure a cost ceiling that cannot be computed.',
+    evidence: 'tests/agents.test.ts',
+  },
   {
     id: 'fs-engine-path-containment',
     category: 'filesystem',

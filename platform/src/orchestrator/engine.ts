@@ -28,9 +28,11 @@ import {
 import { assertIndependentReview, route } from '../domain/router.ts';
 import {
   DomainError,
+  SuspendingError,
   canAttempt,
   defaultRequiredGates,
   hasBudget,
+  renewLease,
   selectNextTask,
   type AgentRole,
   type Task,
@@ -110,6 +112,7 @@ export type TickOutcome =
 type AgentInvocationResult =
   | { readonly kind: 'ok'; readonly response: AgentResponse }
   | { readonly kind: 'violation'; readonly error: SandboxViolationError }
+  | { readonly kind: 'suspend'; readonly reason: string; readonly detail: string }
   | { readonly kind: 'error'; readonly detail: string };
 
 export interface RecoveryReport {
@@ -205,36 +208,103 @@ export class Orchestrator {
    * A task already in flight is always preferred over starting a new one.
    */
   async tick(): Promise<TickOutcome> {
+    return this.advanceOnce([...this.tasks.values()], this.deps.workerId);
+  }
+
+  /**
+   * Advances one phase of one task **belonging to this application**.
+   *
+   * The scoped variant is what a worker calls. Selection is filtered by project before the engine
+   * sees anything, so a worker's dispatch cannot reach another application's task even if the
+   * caller asks for it with a different id — the filter is applied to the projection, not to the
+   * request.
+   */
+  async tickScoped(
+    applicationId: ProjectId,
+    actingWorker: WorkerId = this.deps.workerId,
+  ): Promise<TickOutcome> {
+    const scoped = [...this.tasks.values()].filter(
+      (task) => String(task.projectId) === String(applicationId),
+    );
+    return this.advanceOnce(scoped, actingWorker);
+  }
+
+  private async advanceOnce(
+    candidates: readonly Task[],
+    actingWorker: WorkerId,
+  ): Promise<TickOutcome> {
     const now = this.deps.clock.now();
     await this.reclaimExpiredLeases(now);
 
-    const task = selectNextTask([...this.tasks.values()]);
+    // Re-read after reclaiming: a released lease changes eligibility.
+    const fresh = candidates
+      .map((task) => this.tasks.get(String(task.id)))
+      .filter((task): task is Task => task !== undefined);
+
+    const task = selectNextTask(fresh);
     if (!task) return { kind: 'idle' };
 
     // `from` is the state at the start of the tick, not the last intermediate state: a tick that
     // starts ready and ends testing performed the whole implementation, and reporting it as
     // "implementing → testing" would hide the entry into implementing from the caller.
     const from = task.state;
-    const outcome = await this.dispatch(task, now);
+    const outcome = await this.dispatch(task, now, actingWorker);
     if (outcome.kind === 'idle') return outcome;
     return { ...outcome, from };
   }
 
-  private async dispatch(task: Task, now: string): Promise<TickOutcome> {
+  /** Tasks belonging to one application. The dispatcher's view, and nobody else's. */
+  tasksFor(applicationId: ProjectId): readonly Task[] {
+    return [...this.tasks.values()].filter(
+      (task) => String(task.projectId) === String(applicationId),
+    );
+  }
+
+  /**
+   * Extends the lease a worker holds. Refused unless this worker is the holder.
+   *
+   * A heartbeat is not a progress report — it only keeps a slow phase from being reclaimed. Losing
+   * a lease is not a failure of the work; it means another worker may now take the task, and the
+   * attempt counter is deliberately unaffected.
+   */
+  async heartbeat(id: TaskId, workerId: WorkerId, ttlMs: number): Promise<Task> {
+    const task = this.require(id);
+    const now = this.deps.clock.now();
+    const renewed = renewLease(task, { workerId, at: now, ttlMs });
+    await this.append({
+      type: 'lease.renewed',
+      at: now,
+      projectId: task.projectId,
+      taskId: task.id,
+      workerId,
+      lease: renewed.lease ?? {
+        workerId,
+        acquiredAt: now,
+        expiresAt: new Date(Date.parse(now) + ttlMs).toISOString(),
+      },
+    });
+    return this.require(id);
+  }
+
+  private async dispatch(
+    task: Task,
+    now: string,
+    actingWorker: WorkerId,
+  ): Promise<TickOutcome> {
     switch (task.state) {
       case 'pending':
         return this.promote(task, now);
       case 'ready':
       case 'implementing':
-        return this.implement(task, now);
+        return this.implement(task, now, actingWorker);
       case 'testing':
-        return this.test(task, now);
+        return this.test(task, now, actingWorker);
       case 'reviewing':
-        return this.review(task, now);
+        return this.review(task, now, actingWorker);
       case 'verifying':
-        return this.verify(task, now);
+        return this.verify(task, now, actingWorker);
       case 'gating':
-        return this.gate(task, now);
+        return this.gate(task, now, actingWorker);
       default:
         return { kind: 'idle' };
     }
@@ -306,7 +376,7 @@ export class Orchestrator {
     return this.outcome(task, 'ready', 'dependencies satisfied');
   }
 
-  private async implement(task: Task, now: string): Promise<TickOutcome> {
+  private async implement(task: Task, now: string, actingWorker: WorkerId): Promise<TickOutcome> {
     if (task.state === 'ready' && !canAttempt(task)) {
       const detail =
         `Task used ${task.attempt} of ${task.maxAttempts} attempts without satisfying its gates.`;
@@ -318,7 +388,7 @@ export class Orchestrator {
 
     if (task.state === 'ready') {
       const lease = {
-        workerId: this.deps.workerId,
+        workerId: actingWorker,
         acquiredAt: now,
         expiresAt: new Date(Date.parse(now) + this.leaseTtlMs).toISOString(),
       };
@@ -337,11 +407,12 @@ export class Orchestrator {
     const current = this.require(task.id);
     try {
       // The boundary is checked before the agent is invoked, not after it has run.
-      const workspace = await this.openSandbox(current, 'developer', true);
+      const workspace = await this.openSandbox(current, 'developer', true, actingWorker);
       await this.deps.agents.invoke({
         role: 'developer',
         projectId: current.projectId,
         taskId: current.id,
+        workerId: actingWorker,
         attempt: current.attempt,
         workspace,
         prompt: this.promptFor(current),
@@ -351,6 +422,10 @@ export class Orchestrator {
         await this.recordSandboxDenial(current, 'developer', error, now);
         await this.suspendTask(current, 'isolation-violation', error.message, now);
         return this.outcome(current, 'suspended', error.message);
+      }
+      if (error instanceof SuspendingError) {
+        await this.suspendTask(current, error.reason, error.detail, now);
+        return this.outcome(current, 'suspended', error.detail);
       }
       return this.failCycle(
         current,
@@ -365,14 +440,14 @@ export class Orchestrator {
     return this.outcome(current, 'testing', detail);
   }
 
-  private async test(task: Task, now: string): Promise<TickOutcome> {
+  private async test(task: Task, now: string, actingWorker: WorkerId): Promise<TickOutcome> {
     const stack = this.deps.stackFor(task.projectId);
     const required = task.requiredGates.filter(isExecutionGate);
 
     // Every execution gate is re-run after a correction. A gate that passed two attempts ago is
     // not evidence about the code that exists now.
     for (const gate of required) {
-      const execution = await this.runGate(task, gate, stack);
+      const execution = await this.runGate(task, gate, stack, actingWorker);
       const result = this.executionGateResult(gate, execution, now);
       await this.append({
         type: 'gate.recorded',
@@ -411,7 +486,7 @@ export class Orchestrator {
     );
   }
 
-  private async review(task: Task, now: string): Promise<TickOutcome> {
+  private async review(task: Task, now: string, actingWorker: WorkerId): Promise<TickOutcome> {
     if (!task.requiredGates.includes('review')) {
       const next: AdvanceableState = task.requiredGates.includes('verification')
         ? 'verifying'
@@ -425,11 +500,15 @@ export class Orchestrator {
     // instead of producing a review that looks real.
     assertIndependentReview(route('developer'), route('reviewer'));
 
-    const invocation = await this.invokeAgent(task, 'reviewer');
+    const invocation = await this.invokeAgent(task, 'reviewer', actingWorker);
     if (invocation.kind === 'violation') {
       await this.recordSandboxDenial(task, 'reviewer', invocation.error, now);
       await this.suspendTask(task, 'isolation-violation', invocation.error.message, now);
       return this.outcome(task, 'suspended', invocation.error.message);
+    }
+    if (invocation.kind === 'suspend') {
+      await this.suspendTask(task, invocation.reason, invocation.detail, now);
+      return this.outcome(task, 'suspended', invocation.detail);
     }
     if (invocation.kind === 'error') return this.failCycle(task, [], invocation.detail, now);
     const response = invocation.response;
@@ -479,7 +558,7 @@ export class Orchestrator {
     return this.outcome(current, next, 'review approved');
   }
 
-  private async verify(task: Task, now: string): Promise<TickOutcome> {
+  private async verify(task: Task, now: string, actingWorker: WorkerId): Promise<TickOutcome> {
     if (!task.requiredGates.includes('verification')) {
       const detail = 'verification not required for this task';
       await this.advance(task, 'gating', detail, now);
@@ -488,11 +567,15 @@ export class Orchestrator {
 
     assertIndependentReview(route('developer'), route('verifier'));
 
-    const invocation = await this.invokeAgent(task, 'verifier');
+    const invocation = await this.invokeAgent(task, 'verifier', actingWorker);
     if (invocation.kind === 'violation') {
       await this.recordSandboxDenial(task, 'verifier', invocation.error, now);
       await this.suspendTask(task, 'isolation-violation', invocation.error.message, now);
       return this.outcome(task, 'suspended', invocation.error.message);
+    }
+    if (invocation.kind === 'suspend') {
+      await this.suspendTask(task, invocation.reason, invocation.detail, now);
+      return this.outcome(task, 'suspended', invocation.detail);
     }
     if (invocation.kind === 'error') return this.failCycle(task, [], invocation.detail, now);
     const response = invocation.response;
@@ -538,7 +621,7 @@ export class Orchestrator {
     return this.outcome(current, 'gating', 'verification passed');
   }
 
-  private async gate(task: Task, now: string): Promise<TickOutcome> {
+  private async gate(task: Task, now: string, _actingWorker: WorkerId): Promise<TickOutcome> {
     const evaluation = evaluateGates({
       required: task.requiredGates,
       results: task.gates,
@@ -638,10 +721,11 @@ export class Orchestrator {
     task: Task,
     role: AgentRole,
     requiresWrite: boolean,
+    actingWorker: WorkerId,
   ): Promise<WorkspaceRef> {
     const workspace = await this.deps.runtime.prepareWorkspace({
       projectId: task.projectId,
-      workerId: this.deps.workerId,
+      workerId: actingWorker,
       taskId: task.id,
       branch: branchForTask(task.id),
     });
@@ -668,11 +752,12 @@ export class Orchestrator {
     task: Task,
     gate: GateKind,
     stack: StackProfile,
+    actingWorker: WorkerId,
   ): Promise<GateExecution> {
     try {
       return await this.deps.runtime.runGate({
         projectId: task.projectId,
-        workerId: this.deps.workerId,
+        workerId: actingWorker,
         taskId: task.id,
         gate,
         stack,
@@ -729,13 +814,15 @@ export class Orchestrator {
   private async invokeAgent(
     task: Task,
     role: 'reviewer' | 'verifier',
+    actingWorker: WorkerId,
   ): Promise<AgentInvocationResult> {
     try {
-      const workspace = await this.openSandbox(task, role, false);
+      const workspace = await this.openSandbox(task, role, false, actingWorker);
       const request: AgentRequest = {
         role,
         projectId: task.projectId,
         taskId: task.id,
+        workerId: actingWorker,
         attempt: task.attempt,
         workspace,
         prompt: this.promptFor(task),
@@ -745,6 +832,9 @@ export class Orchestrator {
       // A boundary violation while opening a read-only sandbox is a security event, not a task
       // failure. The caller suspends and records it rather than retrying the same broken claim.
       if (error instanceof SandboxViolationError) return { kind: 'violation', error };
+      if (error instanceof SuspendingError) {
+        return { kind: 'suspend', reason: error.reason, detail: error.detail };
+      }
       const detail = `${role}-error: ${error instanceof Error ? error.message : String(error)}`;
       return { kind: 'error', detail };
     }
@@ -782,6 +872,30 @@ export class Orchestrator {
 
   private outcome(task: Task, to: TaskState, detail: string): TickOutcome {
     return { kind: 'advanced', taskId: task.id, from: task.state, to, detail };
+  }
+
+  /**
+   * Gives a lease back without touching the attempt counter.
+   *
+   * A worker that is being drained, or that hit a condition it cannot fix, releases rather than
+   * waiting for expiry — expiry is the fallback for a worker that died, not the normal path.
+   */
+  async release(id: TaskId, workerId: WorkerId): Promise<Task> {
+    const task = this.require(id);
+    if (task.lease === null || task.lease.workerId !== workerId) {
+      throw new DomainError(
+        'LEASE_NOT_HELD',
+        `Task ${String(id)} is not leased to worker ${String(workerId)}.`,
+      );
+    }
+    await this.append({
+      type: 'lease.released',
+      at: this.deps.clock.now(),
+      projectId: task.projectId,
+      taskId: task.id,
+      workerId,
+    });
+    return this.require(id);
   }
 
   private async append(event: NewEvent): Promise<void> {
