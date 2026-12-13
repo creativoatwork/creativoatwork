@@ -2,6 +2,29 @@
 
 Known gaps and candidate work, roughly by priority. Not a task tracker for in-flight work — that lives in the session log.
 
+## platform/ — DEV AGENT MANAGER
+
+Phase 1 is a tested orchestration core only; `platform/ROADMAP.md` is the plan. What is open here:
+
+- **Nothing is provisioned and nothing runs.** No Cloud Run service, no worker VM, no GitHub App, no
+  `dam` Firestore database, no `/devagentmanager` entry. The 551 tests exercise the engine against
+  test doubles, which is not the same as a working system.
+- **One GCP project with production Hosting.** Chosen on instruction; four mitigations are requirements
+  (`platform/ARCHITECTURE.md` §2). The residual risk is that `roles/datastore.user` is project-wide, so
+  the control-plane account can technically read the site's `(default)` database. A second GCP project
+  removes it and is the documented revisit trigger.
+- **Two architectural choices are defaults, not confirmed answers.** One Compute Engine VM per project,
+  and a GitHub App with per-repository installation tokens. Both were offered as questions and the
+  question was dismissed. Neither is expensive to change before M3.
+- **The engine's developer-role capability guard is unreachable.** It is always permitted, because a
+  developer legitimately writes its own workspace, so its deny path cannot be exercised. The matrix it
+  duplicates is tested exhaustively — but an untested branch is not a control, and this one should be
+  either exercised or deleted rather than left as decoration.
+- **Nothing caps model spend.** `maxAttempts` bounds the loop shape, not the tokens. A per-project daily
+  budget is M6 and must exist before unattended operation.
+- **The platform has its own test runner and no CI.** `cd platform && npm run verify` is manual, exactly
+  like the root build. Nothing runs it on push.
+
 ## Security / correctness
 
 - **No sustained rate cap.** A 3/min per-IP burst limit shipped 2026-08-05 (see `decisions.md`), which closes the runaway-spend risk. What remains: a bot pacing under 3/min can drip mail into `hello@` indefinitely. Closing it needs an hourly counter, which needs storage — a KV namespace keyed `rl:<ip>:<unix-hour>` was the designed approach. Deferred as setup overhead.

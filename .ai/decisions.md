@@ -6,6 +6,47 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — DEV AGENT MANAGER lives in `platform/`, in the same GCP project
+
+**Decision.** Build the autonomous multi-project development platform in this repository, as a
+separate package at `platform/`, and run it in the existing `creativoatwork-54e65` project rather than
+a second GCP project. Phase 1 delivers only the orchestration core and its documentation; no cloud
+resource is provisioned.
+
+**Reasoning.** The repository is the unit of work here — the operator asked for one repository and one
+project, and the dashboard is specified at `creativoatwork.com/devagentmanager`, which only makes sense
+if the platform ships from this deploy unit. A separate package rather than a Vite surface keeps the
+site's build graph untouched: `tsconfig.app.json` includes `src` only, so `npm run build` cannot see
+`platform/`, and the marketing bundle is unaffected. The `/admindash` precedent (2026-08-16) is
+followed exactly: separate entry point, isolated dependency closure, tests that exist for the new
+surface and not for the old one.
+
+**Using one GCP project is a deliberate trade, not an oversight.** It buys one billing relationship,
+one Firebase Auth tenant, and no cross-project IAM. It costs blast radius: platform service accounts
+sit in the same project as production Hosting. Four mitigations are therefore requirements:
+a dedicated Firestore database named `dam` (the site keeps `(default)`, and rules are per-database);
+no Hosting authority for any platform identity, so no platform compromise can deploy or delete the
+website; Firestore access for the control plane only, with workers holding **none**; and one secret per
+credential with a single IAM binding. The residual risk — `roles/datastore.user` is project-wide, so
+the control plane's account can technically read the studio's `(default)` project list — is stated in
+`platform/ARCHITECTURE.md` §2 rather than hidden.
+
+**What this rules out.** No agent, adapter or worker may hold Hosting credentials, a service-account
+key file, or a GitHub token broader than one repository. No platform code may be imported by `src/`.
+The marketing site stays a marketing site: `/admindash` remains the site's only Firebase surface, and
+`/devagentmanager` will be its own entry with its own CSP block. A second GCP project is not
+forbidden — it is recorded in `platform/ROADMAP.md` as a revisit trigger.
+
+**Chosen by default, not by answer.** The worker isolation boundary (one Compute Engine VM per project,
+on demand) and the GitHub credential model (GitHub App installation tokens, one repository each) were
+put to the operator as questions and the question was dismissed. Both were built into the design as
+the recommended option, and both are cheap to change at M2/M3 — before anything is provisioned.
+
+**Verification.** `cd platform && npm run verify` runs `tsc` and 551 tests. The root `npm run build`
+still prints `prerender: injected 27,915 bytes`. Both were executed, not inferred.
+
+---
+
 ## 2026-08-16 — No GitHub token in the browser; the CLI reads private repos
 
 **Decision.** The in-page Gather button reads DNS and public repos only. Private repos are read

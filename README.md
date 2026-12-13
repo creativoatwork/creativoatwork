@@ -6,6 +6,24 @@ Single-page React site with one dynamic dependency: a contact form backed by a C
 
 Product intent, audience, voice, and design constraints live in [`PRODUCT.md`](./PRODUCT.md). Working context for AI-assisted development lives in [`.ai/`](./.ai/).
 
+## The platform (`platform/`)
+
+This repository also contains **DEV AGENT MANAGER**, an autonomous multi-project development
+platform, in [`platform/`](./platform/). It is a separate package with its own `package.json`, its own
+tests and its own deployment target — nothing in it is imported by `src/`, and it is not part of the
+site build.
+
+It is not functional yet: phase 1 is a tested orchestration core with no cloud resources provisioned.
+Read [`platform/README.md`](./platform/README.md) for status and [`platform/ROADMAP.md`](./platform/ROADMAP.md)
+for what comes next.
+
+```bash
+cd platform && npm install && npm run verify   # typecheck + 551 tests
+```
+
+The eventual dashboard will be served at `/devagentmanager` from the same Hosting site, as a third
+Vite entry in the style of `/admindash` — static bytes, no server.
+
 ## Stack
 
 | Layer | Choice |

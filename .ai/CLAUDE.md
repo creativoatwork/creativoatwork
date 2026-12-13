@@ -6,7 +6,9 @@ Where this file and `CCOS.md` disagree, **this file wins** — it describes the 
 
 ## Scope
 
-This repository is a marketing site, not an application platform. Keep it that way unless explicitly asked otherwise.
+This repository is a marketing site, not an application platform — **except `/admindash` and
+`platform/`**, which are two deliberate, bounded exceptions. Keep everything else that way unless
+explicitly asked otherwise.
 
 - Do not add Firebase Auth, Firestore, Storage, or Cloud Functions "for later." Firebase is a static host here.
 - Do not add a state manager, router, component library, or CSS framework alongside Tailwind. There are seven components and one form.

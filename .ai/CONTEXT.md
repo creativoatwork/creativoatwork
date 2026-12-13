@@ -53,6 +53,38 @@ admindash.html  -> src/admin/main.tsx  dashboard, never prerendered
 - **Adding an outbound host means editing the CSP in `firebase.json`.** `connect-src` is an allowlist; a blocked request surfaces as `Failed to fetch` with no HTTP status, which reads like a network error and is not one. This has bitten twice: once on `apis.google.com` for the sign-in popup, once on `api.github.com`/`dns.google` for enrichment — the second time in production, because nothing outside a real browser can catch it.
 - The detection tables in `enrich.ts` and `scripts/enrich-projects.mjs` are duplicated by necessity (browser TS vs plain Node). Change both.
 
+## `platform/` — DEV AGENT MANAGER
+
+Added 2026-12-13, phase 1 only. An autonomous multi-project development platform: it onboards GitHub
+repositories, discovers each stack, plans milestones, then runs implementation → tests → adversarial
+review → independent verification → quality gates with no human in the loop for routine work.
+
+It is a **separate package**, not a Vite surface. `platform/` has its own `package.json`,
+`node_modules`, `tsconfig.json` and `vitest.config.ts`. Nothing in it is imported by `src/`, and
+`npm run build` at the root never reads it — `tsconfig.app.json` includes `src` only.
+
+```
+platform/src/domain/         pure: tasks, gates, policy, routing, stack detection
+platform/src/ports.ts        the seamed boundaries (EventLog, RuntimeProvider, AgentRunner, …)
+platform/src/orchestrator/   events, replay, engine — one phase per tick
+platform/src/adapters/       the local JSONL event log, clock, ids
+platform/tests/              551 tests
+```
+
+**Status.** A tested orchestration core. No cloud resource exists: no Cloud Run service, no worker VM,
+no GitHub App, no Firestore `dam` database, no dashboard. `platform/ROADMAP.md` tracks what is next;
+`platform/SECURITY.md` §9 states plainly what is not protected.
+
+**The decision that shapes it.** The platform uses the existing `creativoatwork-54e65` project rather
+than a second GCP project, on explicit instruction. That puts platform IAM in the same project as
+production Hosting, so four mitigations are requirements rather than suggestions: a dedicated Firestore
+database named `dam` (the site keeps `(default)`), no Hosting authority for any platform service
+account, only the control plane holds Firestore access, and one secret per credential. The residual
+risk and the second-project alternative are in `platform/ARCHITECTURE.md` §2 and `.ai/decisions.md`.
+
+**Verification.** `cd platform && npm run verify` — typecheck plus 551 tests, including a 441-case
+cross-project denial matrix. The root `npm run build` still prints `prerender: injected N bytes`.
+
 ## Stack
 
 - Vite 6, React 18, TypeScript 5.6
