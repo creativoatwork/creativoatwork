@@ -129,15 +129,57 @@ describe('starting', () => {
     expect((await supervisor.get(APP))?.state).toBe('starting');
   });
 
-  it('marks a failed start as failed rather than leaving it starting', async () => {
-    const { supervisor, vm } = harness();
+  it('retries a failed start once, with backoff, then stops', async () => {
+    const { supervisor, vm, clock } = harness();
     await supervisor.provision(APP);
     vm.failStart = new Error('quota exceeded');
 
-    const result = await supervisor.ensureRunning(APP, 'automatic');
+    const first = await supervisor.ensureRunning(APP, 'automatic');
+    expect(first.ready).toBe(false);
+    if (!first.ready) expect(first.reason).toBe('start-backoff');
+    const afterFirst = await supervisor.get(APP);
+    expect(afterFirst?.state).toBe('idle-stopped');
+    expect(afterFirst?.startFailures).toBe(1);
+    expect(afterFirst?.retryAfter).not.toBeNull();
+
+    // An immediate retry is refused rather than hammering the API.
+    const duringBackoff = await supervisor.ensureRunning(APP, 'automatic');
+    expect(duringBackoff.ready).toBe(false);
+    if (!duringBackoff.ready) expect(duringBackoff.reason).toBe('start-backoff');
+
+    clock.advance(5 * 60 * 1000);
+    const second = await supervisor.ensureRunning(APP, 'automatic');
+    expect(second.ready).toBe(false);
+    if (!second.ready) expect(second.reason).toBe('start-failed');
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+    // Two attempts, no more: the worker now waits for a human.
+    expect((await supervisor.get(APP))?.startFailures).toBe(2);
+  });
+
+  it('reports a manual start failure immediately, with no silent retry', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    vm.failStart = new Error('image not found');
+
+    const result = await supervisor.ensureRunning(APP, 'manual');
     expect(result.ready).toBe(false);
     if (!result.ready) expect(result.reason).toBe('start-failed');
     expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+
+  it('lets an operator start during backoff, which clears it', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    vm.failStart = new Error('transient');
+    await supervisor.ensureRunning(APP, 'automatic');
+    expect((await supervisor.get(APP))?.retryAfter).not.toBeNull();
+
+    vm.failStart = null;
+    const result = await supervisor.ensureRunning(APP, 'manual');
+    expect(result.ready).toBe(true);
+    const worker = await supervisor.get(APP);
+    expect(worker?.retryAfter).toBeNull();
+    expect(worker?.startFailures).toBe(0);
   });
 
   it('refuses to start a worker that was never provisioned', async () => {

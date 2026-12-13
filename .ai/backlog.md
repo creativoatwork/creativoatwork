@@ -4,28 +4,29 @@ Known gaps and candidate work, roughly by priority. Not a task tracker for in-fl
 
 ## platform/ — DEV AGENT MANAGER
 
-M2 reviewed; M3-A specified; the worker lifecycle architecture decided (ADR-001). Nothing provisioned.
+M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned.
 
-- **Correction to an earlier cost claim.** Cloud NAT costs `$0.0014` per VM per hour at this scale
-  (`$0.044` is the >32-VM rate), so NAT is ≈ $4.7/month per application, not ≈ $32. **Persistent disk
-  is the dominant idle cost** at ≈ $8/month per application. `platform/docs/cost-model.md` supersedes
-  the numbers in `docs/operations.md` §2.
-- **Blocked on the operator.** `platform/docs/m3a-provisioning.md` F1–F27, plus approval of an idle
-  floor of about $8 per application before any work runs.
-- **Cold start is unmeasured.** A stopped VM takes tens of seconds to boot plus agent startup. If a
-  queue of small tasks spends more time starting than working, the idle timeout needs to batch work —
-  measure before tuning.
-- **The metadata block is one `iptables` rule.** If it fails to apply, agents can reach the identity
-  token endpoint. The supervisor must verify it at boot and refuse to work without it; that check is
-  an M3-B2 acceptance criterion, not an assumption.
-- **Snapshot-and-delete is designed but not implemented.** The idle floor stays at $8/application until
-  an archive policy exists for applications idle for weeks.
-- **Spot VMs are tempting and not default.** Up to 91% cheaper, but preemption mid-phase wastes tokens;
-  only after checkpointing is proven under real preemption.
-- **The HMAC worker token is still the default in code.** Google identity verification is implemented
-  and tested; wiring it in is M3-B1.
-- **CI has never run on GitHub**, and branch protection is not configured.
-- **No tested Firestore restore.**
+- **Two cost figures were wrong and are corrected.** Standard snapshot storage is $0.05/GiB-month (the
+  $0.026 figure is archive snapshots, 90-day minimum). The idle disk was over-provisioned at 80 GiB;
+  40 GiB (10 boot + 30 data) is $4.00/month instead of $8.00. `platform/docs/cost-model.md` supersedes
+  all earlier numbers.
+- **A static external IP attached to a stopped VM costs $3.65/month.** Google counts it as in use
+  whether or not the instance runs. The design allocates no external IP, so this cannot bite — but it
+  is the trap to avoid if anyone "simplifies" networking later.
+- **Cloud NAT's cost for a stopped VM is undocumented.** Rather than guess, the gateway becomes part of
+  the VM lifecycle (created on start, deleted on stop). That must be proven reliable in M3-B2; the
+  fallback is ≈ $4.5/month per idle application.
+- **The metadata block has a mutation test that has not been run.** `docs/m3b-security-acceptance.md`
+  S5 requires removing the iptables rule and confirming the agent can then reach the token endpoint. A
+  rule that has never been removed is a rule nobody has proven is doing the work.
+- **Egress is per VM, not per uid.** The agent and supervisor share one network identity, so the agent
+  reaches everything the supervisor can; the only per-uid control is the metadata server. Per-uid egress
+  needs a network namespace or proxy — future hardening.
+- **DNS is not blocked.** It resolves names even where egress is denied, which is a low-bandwidth
+  exfiltration channel. Recorded in the acceptance plan (S18) rather than papered over.
+- **Cold start is still unmeasured.** If a queue of small tasks spends more time starting than working,
+  the idle timeout needs to batch work.
+- **Everything requiring a real VM remains unverified.** S1–S20 and T1–T10 are checklists; none has run.
 
 ## Security / correctness
 

@@ -6,6 +6,48 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — Post-ADR review: cost model corrected, start retries bounded
+
+**Decision.** ADR-001 stands — one VM per application, stopped by default. Three things change: two
+cost figures are corrected, the disk is halved to 40 GiB, and start failures become bounded retries with
+backoff instead of an immediate `failed` state. Cloud NAT becomes part of the VM lifecycle.
+
+**Cost corrections, verified against the official pages on 2026-12-13.**
+
+1. **Standard snapshot storage is $0.05/GiB-month.** The $0.026 used earlier is the *archive* rate,
+   which carries a 90-day minimum and retrieval charges. The recommended retention is one weekly
+   snapshot at ≈ 12 GiB compressed → $0.60/month, not $0.31.
+2. **The idle disk was over-provisioned.** 80 GiB (20 boot + 60 data) at $8.00/month became 40 GiB
+   (10 boot + 30 data) at $4.00/month. Nothing needed the extra 40 GiB; the number had never been
+   examined against the workload.
+3. **A static external IP on a stopped VM costs $3.65/month**, because Google counts it as in use
+   whether or not the instance runs. The design allocates no external IP at all — cheaper and smaller
+   in attack surface — so this is a trap recorded against future "simplification".
+
+**The Cloud NAT ambiguity was removed rather than guessed at.** The published model bills per VM
+"using the gateway" and does not say whether a stopped VM still holds an assignment. Instead of
+assuming, the gateway is created with the VM and deleted with it. The idle floor then cannot include
+NAT by construction, and the question stops mattering.
+
+**Start failures are bounded.** Previously a failed start went straight to `failed`, which put the
+worker in a state only a human could leave — so a transient boot failure cost an operator's attention.
+Now: one automatic retry after a 60-second backoff (doubling), then `failed`. A **manual** start that
+fails goes straight to `failed`, because an operator is watching and a silent retry would hide the
+error. `maxStartAttempts` and `startBackoffMs` are per-worker configuration.
+
+**Switching back to automatic mode is a permission, not an action.** It does not start the worker and
+does not clear a manual stop. The mode says the platform *may* start it; the state says a human stopped
+it; both must agree. This is now documented and tested, because "automatic mode resumes automatic
+behaviour" is a reasonable expectation that the UI must therefore state.
+
+**Verification.** `npm run verify` → 24 files, 811 tests, including a transition-matrix test that
+compares the code's table against an independent copy and the ADR's. Still nothing provisioned: the
+metadata block, the NAT lifecycle, the egress allowlist and the IAM independence remain
+`cloud-required`, and `docs/m3b-security-acceptance.md` adds the mutation test that proves the metadata
+block is what does the work.
+
+---
+
 ## 2026-12-13 — ADR-001: one VM per application, stopped by default
 
 **Decision.** Each managed application gets its own Compute Engine VM, which exists but is powered off

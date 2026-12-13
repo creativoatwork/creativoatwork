@@ -71,7 +71,8 @@ export type EnsureReason =
   | 'failed'
   | 'not-provisioned'
   | 'fleet-limit'
-  | 'start-failed';
+  | 'start-failed'
+  | 'start-backoff';
 
 export type EnsureRunningResult =
   | { readonly ready: true; readonly startedNow: boolean }
@@ -150,7 +151,8 @@ export class WorkerSupervisor {
       };
     }
 
-    const refusal = refusalForStart(worker, source);
+    const nowIso = this.options.clock.now();
+    const refusal = refusalForStart(worker, source, nowIso);
     if (refusal !== null) {
       const reason: EnsureReason =
         refusal === 'manual-stop'
@@ -161,11 +163,17 @@ export class WorkerSupervisor {
               ? 'quarantined'
               : refusal === 'not-ready'
                 ? 'not-provisioned'
-                : 'failed';
+                : refusal === 'backoff'
+                  ? 'start-backoff'
+                  : 'failed';
       return {
         ready: false,
         reason,
-        detail: `Worker cannot start automatically: ${refusal}.`,
+        detail:
+          refusal === 'backoff'
+            ? `Worker start failed ${worker.startFailures} time(s); next automatic attempt after ` +
+              `${String(worker.retryAfter)}.`
+            : `Worker cannot start automatically: ${refusal}.`,
       };
     }
 
@@ -194,11 +202,24 @@ export class WorkerSupervisor {
     try {
       outcome = await this.options.controller.start(applicationId);
     } catch (error) {
-      await this.fail(applicationId, `VM start failed: ${error instanceof Error ? error.message : String(error)}`);
+      const detail = error instanceof Error ? error.message : String(error);
+      // Bounded, with backoff: a boot loop that retried immediately would hammer the API and the
+      // budget. `start-failed` decides between one more scheduled attempt and `failed`.
+      const afterFailure = applyLifecycleEvent(starting, {
+        type: 'start-failed',
+        source,
+        detail,
+        at: this.options.clock.now(),
+      });
+      await this.options.store.save(afterFailure);
       return {
         ready: false,
-        reason: 'start-failed',
-        detail: error instanceof Error ? error.message : String(error),
+        reason: afterFailure.state === 'failed' ? 'start-failed' : 'start-backoff',
+        detail:
+          afterFailure.state === 'failed'
+            ? detail
+            : `${detail} (attempt ${afterFailure.startFailures} of ${afterFailure.maxStartAttempts}; ` +
+              `retry after ${String(afterFailure.retryAfter)})`,
       };
     }
 

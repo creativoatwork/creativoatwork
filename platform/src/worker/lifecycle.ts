@@ -68,6 +68,16 @@ export interface WorkerLifecycle {
   readonly activeExecution: ActiveExecution | null;
   readonly health: 'unknown' | 'healthy' | 'unreachable';
   readonly failure: string | null;
+  /**
+   * Consecutive start failures. Bounded by `maxStartAttempts`, and the reason it exists is the
+   * requirement that a failed start cannot cause uncontrolled retries: two attempts with backoff,
+   * then the worker stops and waits for a human.
+   */
+  readonly startFailures: number;
+  /** Automatic start is refused before this instant. Null when not in backoff. */
+  readonly retryAfter: string | null;
+  readonly maxStartAttempts: number;
+  readonly startBackoffMs: number;
 }
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -75,7 +85,13 @@ export const DEFAULT_MAX_RUNTIME_MS = 4 * 60 * 60 * 1000;
 
 export function initialLifecycle(
   applicationId: ProjectId,
-  options: { readonly mode?: WorkerMode; readonly idleTimeoutMs?: number; readonly maxRuntimeMs?: number } = {},
+  options: {
+    readonly mode?: WorkerMode;
+    readonly idleTimeoutMs?: number;
+    readonly maxRuntimeMs?: number;
+    readonly maxStartAttempts?: number;
+    readonly startBackoffMs?: number;
+  } = {},
 ): WorkerLifecycle {
   return {
     applicationId,
@@ -91,6 +107,10 @@ export function initialLifecycle(
     activeExecution: null,
     health: 'unknown',
     failure: null,
+    startFailures: 0,
+    retryAfter: null,
+    maxStartAttempts: options.maxStartAttempts ?? 2,
+    startBackoffMs: options.startBackoffMs ?? 60_000,
   };
 }
 
@@ -101,6 +121,12 @@ export type LifecycleEvent =
   | {
       readonly type: 'stop-requested';
       readonly reason: 'manual' | 'idle-timeout' | 'max-runtime';
+      readonly at: string;
+    }
+  | {
+      readonly type: 'start-failed';
+      readonly source: 'automatic' | 'manual';
+      readonly detail: string;
       readonly at: string;
     }
   | { readonly type: 'stopped'; readonly at: string }
@@ -119,7 +145,8 @@ export type LifecycleEvent =
 const TRANSITIONS: Readonly<Record<WorkerState, readonly WorkerState[]>> = {
   provisioning: ['idle-stopped', 'failed', 'quarantined'],
   'idle-stopped': ['starting', 'stopped', 'failed', 'quarantined'],
-  starting: ['running', 'stopping', 'failed', 'quarantined'],
+  // Back to `idle-stopped` on a recoverable start failure, so a bounded retry can be scheduled.
+  starting: ['running', 'stopping', 'idle-stopped', 'failed', 'quarantined'],
   running: ['stopping', 'failed', 'quarantined'],
   stopping: ['idle-stopped', 'stopped', 'failed', 'quarantined'],
   stopped: ['starting', 'failed', 'quarantined'],
@@ -166,11 +193,13 @@ export type StartRefusal =
   | 'quarantined'
   | 'not-ready'
   | 'already-running'
-  | 'in-flight';
+  | 'in-flight'
+  | 'backoff';
 
 export function refusalForStart(
   worker: WorkerLifecycle,
   source: 'automatic' | 'manual',
+  now?: string,
 ): StartRefusal | null {
   if (worker.state === 'quarantined') return 'quarantined';
   if (worker.state === 'provisioning') return 'not-ready';
@@ -180,8 +209,17 @@ export function refusalForStart(
     if (worker.mode !== 'automatic') return 'manual-mode';
     if (worker.state === 'stopped') return 'manual-stop';
     if (worker.state === 'failed') return 'in-flight';
+    // Bounded retries: after a failed start the worker waits before the next automatic attempt.
+    if (now !== undefined && worker.retryAfter !== null && Date.parse(worker.retryAfter) > Date.parse(now)) {
+      return 'backoff';
+    }
   }
   return null;
+}
+
+/** True while an automatic start would be refused purely for backoff. */
+export function isInStartBackoff(worker: WorkerLifecycle, now: string): boolean {
+  return worker.retryAfter !== null && Date.parse(worker.retryAfter) > Date.parse(now);
 }
 
 export function applyLifecycleEvent(worker: WorkerLifecycle, event: LifecycleEvent): WorkerLifecycle {
@@ -190,14 +228,19 @@ export function applyLifecycleEvent(worker: WorkerLifecycle, event: LifecycleEve
       return move(worker, 'idle-stopped', { health: 'unknown', failure: null });
 
     case 'start-requested': {
-      const refusal = refusalForStart(worker, event.source);
+      const refusal = refusalForStart(worker, event.source, event.at);
       if (refusal !== null) {
         throw new DomainError(
           'WORKER_START_REFUSED',
           `Worker for ${String(worker.applicationId)} cannot start (${event.source}): ${refusal}.`,
         );
       }
-      return move(worker, 'starting', { stopReason: null, failure: null });
+      return move(worker, 'starting', {
+        stopReason: null,
+        failure: null,
+        // An explicit manual start clears any pending backoff: the operator has decided.
+        ...(event.source === 'manual' ? { retryAfter: null } : {}),
+      });
     }
 
     case 'started':
@@ -207,7 +250,38 @@ export function applyLifecycleEvent(worker: WorkerLifecycle, event: LifecycleEve
         lastActivityAt: event.at,
         health: 'healthy',
         failure: null,
+        startFailures: 0,
+        retryAfter: null,
       });
+
+    case 'start-failed': {
+      if (worker.state !== 'starting') {
+        throw new DomainError(
+          'WORKER_NOT_STARTING',
+          `Worker for ${String(worker.applicationId)} is "${worker.state}" and cannot fail a start.`,
+        );
+      }
+      const failures = worker.startFailures + 1;
+      // A manual start that fails is reported immediately: an operator is watching, and a silent
+      // retry would hide the error behind a spinner.
+      if (event.source === 'manual' || failures >= worker.maxStartAttempts) {
+        return move(worker, 'failed', {
+          failure: event.detail,
+          health: 'unreachable',
+          runningSince: null,
+          startFailures: failures,
+          retryAfter: null,
+          stopReason: 'failure',
+        });
+      }
+      const backoff = worker.startBackoffMs * 2 ** (failures - 1);
+      return move(worker, 'idle-stopped', {
+        failure: event.detail,
+        health: 'unknown',
+        startFailures: failures,
+        retryAfter: new Date(Date.parse(event.at) + backoff).toISOString(),
+      });
+    }
 
     case 'stop-requested':
       return move(worker, 'stopping', { stopReason: event.reason });

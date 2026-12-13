@@ -43,8 +43,8 @@ spend (which is unbounded by nature and belongs to the budget system, not this t
 |---|---|---|
 | Worker VM | $0.0671/h × 20 h | **$1.34** |
 | Worker VM, if left running | $0.0671/h × 730 h | $49.00 |
-| Persistent disk ×2 apps | $0.10/GB/mo × 60 GB × 2 | **$12.00** |
-| Cloud NAT ×2 | $0.0014/h per VM + $0.005/h per IP, × 730 h × 2 | **$9.34** |
+| Persistent disk ×2 apps | $0.10/GiB/mo × 40 GiB × 2 | **$8.00** |
+| Cloud NAT ×2 | lifecycle-managed: only while running | **$0–1** |
 | Cloud NAT data processing | $0.045/GB × ~20 GB | ~$0.90 |
 | Cloud Run | scales to zero; ~43k ticks/mo at minimal CPU | **$0–5** |
 | Cloud Scheduler | 1 job | $0.10 |
@@ -52,7 +52,8 @@ spend (which is unbounded by nature and belongs to the budget system, not this t
 | Secret Manager | ~8 versions, low access volume | ~$0.60 |
 | Cloud Storage | ~5 GB | ~$0.10 |
 | Monitoring / Logging | within free tier | $0 |
-| **Total, workers stopped when idle** | | **≈ $25/month** |
+| Standard snapshots ×2 | 12 GiB compressed × $0.05 × 2 | **$1.20** |
+| **Total, workers stopped when idle** | | **≈ $10/month** |
 | **Total, workers left running** | | **≈ $120/month** |
 
 **Correction:** an earlier version of this table used $0.044/hour for NAT and called it the dominant
@@ -60,8 +61,9 @@ cost. That is the rate for gateways serving more than 32 VMs. At this scale NAT 
 hour plus $0.005 per IP, so two gateways are ≈ $9/month. **Persistent disk is the dominant fixed cost**,
 not NAT. Full numbers and scenarios are in `docs/cost-model.md`.
 
-With one test application the figure is roughly **$18/month** for that application plus under $1 for the
-control plane — the number to approve before provisioning.
+With one test application the figure is roughly **$8/month** for that application plus under $1 for the
+control plane — the number to approve before provisioning. `docs/cost-model.md` is the authority; this
+table is a summary.
 
 ## 3. Accounts and projects the operator must create
 

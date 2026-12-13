@@ -13,6 +13,7 @@ import {
   describeWorkerState,
   evaluateLifecycle,
   initialLifecycle,
+  isInStartBackoff,
   isPowered,
   mayAutoStart,
   projectId,
@@ -20,6 +21,7 @@ import {
   taskId,
   WORKER_STATES,
   type WorkerLifecycle,
+  type WorkerState,
 } from '../src/index.ts';
 
 const APP = projectId('alpha');
@@ -30,6 +32,12 @@ function provisioned(overrides: Partial<WorkerLifecycle> = {}): WorkerLifecycle 
     ...applyLifecycleEvent(initialLifecycle(APP), { type: 'provisioned', at: AT }),
     ...overrides,
   };
+}
+
+function stoppedWorker(): WorkerLifecycle {
+  const ran = running();
+  const stopping = applyLifecycleEvent(ran, { type: 'stop-requested', reason: 'manual', at: AT });
+  return applyLifecycleEvent(stopping, { type: 'stopped', at: AT });
 }
 
 function running(overrides: Partial<WorkerLifecycle> = {}): WorkerLifecycle {
@@ -135,6 +143,149 @@ describe('a manual stop is never undone automatically', () => {
     const stopped = applyLifecycleEvent(stopping, { type: 'stopped', at: AT });
     expect(stopped.state).toBe('idle-stopped');
     expect(mayAutoStart(stopped)).toBe(true);
+  });
+});
+
+describe('bounded start retries', () => {
+  function starting(): WorkerLifecycle {
+    return applyLifecycleEvent(provisioned(), {
+      type: 'start-requested',
+      source: 'automatic',
+      at: AT,
+    });
+  }
+
+  it('returns to idle-stopped with a backoff after the first failure', () => {
+    const failed = applyLifecycleEvent(starting(), {
+      type: 'start-failed',
+      source: 'automatic',
+      detail: 'boot timeout',
+      at: AT,
+    });
+    expect(failed.state).toBe('idle-stopped');
+    expect(failed.startFailures).toBe(1);
+    expect(failed.retryAfter).toBe('2026-12-13T10:01:00.000Z');
+  });
+
+  it('refuses an automatic start before the backoff expires, and allows it after', () => {
+    const failed = applyLifecycleEvent(starting(), {
+      type: 'start-failed',
+      source: 'automatic',
+      detail: 'boot timeout',
+      at: AT,
+    });
+
+    expect(refusalForStart(failed, 'automatic', '2026-12-13T10:00:30.000Z')).toBe('backoff');
+    expect(refusalForStart(failed, 'automatic', '2026-12-13T10:01:01.000Z')).toBeNull();
+    expect(isInStartBackoff(failed, '2026-12-13T10:00:30.000Z')).toBe(true);
+  });
+
+  it('gives up after the configured attempts and enters failed', () => {
+    const first = applyLifecycleEvent(starting(), {
+      type: 'start-failed',
+      source: 'automatic',
+      detail: 'boot timeout',
+      at: AT,
+    });
+    const secondAttempt = applyLifecycleEvent(first, {
+      type: 'start-requested',
+      source: 'automatic',
+      at: '2026-12-13T10:05:00.000Z',
+    });
+    const second = applyLifecycleEvent(secondAttempt, {
+      type: 'start-failed',
+      source: 'automatic',
+      detail: 'boot timeout',
+      at: '2026-12-13T10:05:00.000Z',
+    });
+
+    expect(second.state).toBe('failed');
+    expect(second.startFailures).toBe(2);
+    expect(refusalForStart(second, 'automatic', '2026-12-13T12:00:00.000Z')).toBe('in-flight');
+  });
+
+  it('fails a manual start immediately rather than scheduling a retry', () => {
+    const manualStart = applyLifecycleEvent(stoppedWorker(), {
+      type: 'start-requested',
+      source: 'manual',
+      at: AT,
+    });
+    const failed = applyLifecycleEvent(manualStart, {
+      type: 'start-failed',
+      source: 'manual',
+      detail: 'image not found',
+      at: AT,
+    });
+    expect(failed.state).toBe('failed');
+    expect(failed.retryAfter).toBeNull();
+  });
+
+  it('clears the failure count once a start succeeds', () => {
+    const failed = applyLifecycleEvent(starting(), {
+      type: 'start-failed',
+      source: 'automatic',
+      detail: 'transient',
+      at: AT,
+    });
+    const retried = applyLifecycleEvent(failed, {
+      type: 'start-requested',
+      source: 'automatic',
+      at: '2026-12-13T10:05:00.000Z',
+    });
+    const running = applyLifecycleEvent(retried, { type: 'started', at: '2026-12-13T10:05:10.000Z' });
+
+    expect(running.startFailures).toBe(0);
+    expect(running.retryAfter).toBeNull();
+  });
+
+  it('cannot fail a start from a state that is not starting', () => {
+    expect(() =>
+      applyLifecycleEvent(provisioned(), {
+        type: 'start-failed',
+        source: 'automatic',
+        detail: 'x',
+        at: AT,
+      }),
+    ).toThrow(/cannot fail a start/);
+  });
+
+  it('does not clear a manual stop when a start fails automatically', () => {
+    const worker = applyLifecycleEvent(starting(), {
+      type: 'start-failed',
+      source: 'automatic',
+      detail: 'x',
+      at: AT,
+    });
+    expect(worker.state).toBe('idle-stopped');
+    expect(worker.stopReason).toBeNull();
+  });
+});
+
+describe('switching back to automatic mode', () => {
+  it('does not start the worker and does not clear a manual stop', () => {
+    const stopped = stoppedWorker();
+    const automatic = applyLifecycleEvent(stopped, { type: 'set-mode', mode: 'automatic' });
+
+    // The mode is a permission, not an action: nothing powers on, and the manual stop still holds
+    // until an operator starts the worker by hand.
+    expect(automatic.state).toBe('stopped');
+    expect(automatic.mode).toBe('automatic');
+    expect(refusalForStart(automatic, 'automatic')).toBe('manual-stop');
+    expect(refusalForStart(automatic, 'manual')).toBeNull();
+  });
+
+  it('resumes automatic idling only after the operator starts it once', () => {
+    const stopped = stoppedWorker();
+    const automatic = applyLifecycleEvent(stopped, { type: 'set-mode', mode: 'automatic' });
+    const startingNow = applyLifecycleEvent(automatic, {
+      type: 'start-requested',
+      source: 'manual',
+      at: AT,
+    });
+    const runningNow = applyLifecycleEvent(startingNow, { type: 'started', at: AT });
+
+    expect(runningNow.state).toBe('running');
+    expect(runningNow.mode).toBe('automatic');
   });
 });
 
@@ -253,6 +404,51 @@ describe('configuration', () => {
     const configured = applyLifecycleEvent(provisioned(), { type: 'configured', idleTimeoutMs: 1_000 });
     expect(configured.idleTimeoutMs).toBe(1_000);
     expect(configured.maxRuntimeMs).toBeGreaterThan(1_000);
+  });
+});
+
+describe('the transition matrix is complete and matches the documentation', () => {
+  /**
+   * The expected table, written out independently of the implementation source.
+   *
+   * If this drifts from `TRANSITIONS` in `lifecycle.ts`, one of the two is wrong — and the ADR's
+   * table is a third copy that must agree. That is deliberate: three copies make an accidental edit
+   * loud rather than silent.
+   */
+  const EXPECTED: Record<WorkerState, readonly WorkerState[]> = {
+    provisioning: ['idle-stopped', 'failed', 'quarantined'],
+    'idle-stopped': ['starting', 'stopped', 'failed', 'quarantined'],
+    starting: ['running', 'stopping', 'idle-stopped', 'failed', 'quarantined'],
+    running: ['stopping', 'failed', 'quarantined'],
+    stopping: ['idle-stopped', 'stopped', 'failed', 'quarantined'],
+    stopped: ['starting', 'failed', 'quarantined'],
+    failed: ['starting', 'idle-stopped', 'stopped', 'quarantined'],
+    quarantined: ['stopped'],
+  };
+
+  it.each(WORKER_STATES)('matches for %s', (state) => {
+    const actual = WORKER_STATES.filter((candidate) => canTransitionWorker(state, candidate));
+    const expected = EXPECTED[state];
+    expect(actual.sort()).toEqual([...expected].sort());
+  });
+
+  it('can reach every state from somewhere', () => {
+    for (const target of WORKER_STATES) {
+      if (target === 'provisioning') continue; // the initial state
+      const reachable = WORKER_STATES.some((from) => canTransitionWorker(from, target));
+      expect(reachable, target).toBe(true);
+    }
+  });
+
+  it('never leaves quarantine automatically', () => {
+    const exits = WORKER_STATES.filter((candidate) => canTransitionWorker('quarantined', candidate));
+    expect(exits).toEqual(['stopped']);
+  });
+
+  it('does not allow a direct jump into running from a stopped state', () => {
+    for (const from of ['idle-stopped', 'stopped', 'failed', 'provisioning'] as const) {
+      expect(canTransitionWorker(from, 'running'), from).toBe(false);
+    }
   });
 });
 

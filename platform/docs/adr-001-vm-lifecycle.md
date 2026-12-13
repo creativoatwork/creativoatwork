@@ -75,9 +75,33 @@ Two details worth stating:
 | Maximum runtime | `running` for `maxRuntimeMs`, **with** an active execution | `drain` — stop after the current phase |
 | Maximum runtime | `running` for `maxRuntimeMs`, **without** an active execution | `stop` (reason `max-runtime`) |
 | Never | An active execution | No idle stop; a maximum runtime drains rather than kills |
+| Start failure | Automatic | Bounded: one scheduled retry with backoff, then `failed`. A manual start that fails goes straight to `failed` |
 
 A drain is deliberate: interrupting an agent mid-write wastes the tokens already spent and can leave a
 half-applied change. The phase boundary is the safe point.
+
+### 2.4 Start failures are bounded
+
+A boot loop that retried immediately would hammer the Compute API and, worse, keep a failing VM's
+cost accruing while looking like progress. So:
+
+| Attempt | Source | Result |
+|---|---|---|
+| 1 | automatic | Back to `idle-stopped` with `retryAfter = now + 60s`, `startFailures = 1` |
+| 2 | automatic, after `retryAfter` | `failed`, `startFailures = 2`; no further automatic attempts |
+| any | manual | `failed` immediately — an operator is watching, and a silent retry hides the error |
+
+`maxStartAttempts` (default 2) and `startBackoffMs` (default 60s, doubling) are per-worker
+configuration. A successful start resets both. An operator can start during backoff, which clears it.
+
+### 2.5 Switching back to automatic mode is a permission, not an action
+
+`set-mode automatic` on a manually stopped worker does **not** start it and does **not** clear the
+manual stop. The mode says "the platform may start this"; the state says "a human stopped it". Both must
+agree before anything powers on, which is why switching to automatic and then waiting produces nothing
+until the operator starts it once by hand. `tests/worker-lifecycle.test.ts` asserts exactly that,
+because the alternative reading — "automatic mode resumes automatic behaviour immediately" — is a
+reasonable expectation that the UI must therefore state explicitly.
 
 ## 3. Safe shutdown
 
@@ -172,6 +196,7 @@ API call the control plane authorizes and applies through the supervisor.
 | Field | Notes |
 |---|---|
 | Worker status | One of the eight states, rendered with `describeWorkerState()` |
+| Start failures | `startFailures` of `maxStartAttempts`, and the time of the next automatic attempt when in backoff |
 | Start / Stop / Restart | Manual actions; stop is immediate in intent but graceful in execution |
 | Mode | `automatic` or `manual`; switching to automatic does not start anything |
 | Idle timeout | Minutes; editing it does not restart the VM |
@@ -257,6 +282,16 @@ Two claims in the M3-A documents were wrong and are corrected here and in `docs/
    The consequence: **NAT is no longer the dominant fixed cost; persistent disk is.**
 2. **The M3-A estimate assumed continuously running VMs.** With lifecycle management the compute line
    becomes proportional to actual execution hours.
+3. **Standard snapshot storage is $0.05/GiB-month, not $0.026.** The lower figure is *archive* snapshots,
+   which carry a 90-day minimum and retrieval charges.
+4. **The $8 idle figure assumed 80 GiB.** 10 GiB boot + 30 GiB data is 40 GiB → $4.00/month, and that is
+   the recommended configuration. `docs/cost-model.md` §8 has the comparison.
+5. **A static external IP attached to a stopped VM costs $3.65/month.** Google counts it as "in use"
+   whether the instance runs or not. The design allocates no external IP at all, which is both cheaper
+   and smaller in attack surface.
+6. **Cloud NAT's behaviour for a stopped VM is ambiguous** in the published model. Rather than assume
+   it is free, the gateway becomes part of the VM lifecycle — created on start, deleted on stop —
+   which removes the question instead of guessing at it.
 
 ## 12. Outstanding risks
 
@@ -272,4 +307,7 @@ Two claims in the M3-A documents were wrong and are corrected here and in `docs/
   surprise, not a security one.
 - **Spot VMs are tempting and not default.** Up to 91% cheaper, but preemption mid-phase wastes tokens.
   Acceptable only with checkpointing proven under real preemption.
-- **Every cloud control in §5.3 is unverified** until M3-B5.
+- **Every cloud control in §5.3 is unverified** until M3-B5. `docs/m3b-security-acceptance.md` is the
+  checklist, including the mutation test that proves the metadata block is what is doing the work.
+- **The cloud cost figures are estimates.** `docs/cost-model.md` §10 lists the six measurements that
+  replace them with billed reality.

@@ -365,6 +365,7 @@ export {
   describeWorkerState,
   evaluateLifecycle,
   initialLifecycle,
+  isInStartBackoff,
   isPowered,
   isStopped,
   mayAutoStart,
