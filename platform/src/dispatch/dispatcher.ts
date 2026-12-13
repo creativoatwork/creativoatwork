@@ -70,6 +70,20 @@ export interface DispatcherOptions {
   readonly egressAllowlist: readonly string[];
   /** Where a confirmed isolation failure is sent. A log sink today, an alerting policy in M6. */
   readonly onSecurityAlert?: (alert: SecurityAlert) => Promise<void> | void;
+  /**
+   * Optional VM lifecycle control. When present, a claim is refused unless the worker is powered on
+   * — and the start is attempted only after a task has been found, so an idle fleet does not wake up
+   * to discover there was no work.
+   */
+  readonly workers?: WorkerPowerControl;
+}
+
+export type WorkerPowerResult =
+  | { readonly ready: true }
+  | { readonly ready: false; readonly reason: string; readonly detail: string };
+
+export interface WorkerPowerControl {
+  ensureRunning(applicationId: ProjectId, source: 'automatic'): Promise<WorkerPowerResult>;
 }
 
 interface RememberedClaim {
@@ -150,6 +164,19 @@ export class OrchestratingDispatcher implements JobDispatcher {
         code: 'lease-held-elsewhere',
         detail: `Task ${String(task.id)} is leased to ${String(task.lease.workerId)}.`,
       };
+    }
+
+    // A task exists, so waking the worker is worth the money. This is deliberately after selection:
+    // starting a VM and then finding nothing to do is the most avoidable cost in the system.
+    if (this.options.workers) {
+      const power = await this.options.workers.ensureRunning(application.id, 'automatic');
+      if (!power.ready) {
+        return {
+          kind: 'denied',
+          code: 'worker-not-ready',
+          detail: `${power.reason}: ${power.detail}`,
+        };
+      }
     }
 
     const job = this.jobFor(application.id, application.cloudProjectId, task);

@@ -9,6 +9,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   DispatchError,
+  OrchestratingDispatcher,
+  budgetPolicy,
   cloudProjectId,
   projectId,
   taskId,
@@ -16,6 +18,8 @@ import {
   type SecurityAlert,
 } from '../src/index.ts';
 import { Harness, ALPHA_CLOUD, BETA_CLOUD } from './support/harness.ts';
+import { UNPRICED } from '../src/budget/pricing.ts';
+import { DEFAULT_WORKSPACE_HOSTS, workspaceRootFor } from './support/doubles.ts';
 
 async function platform(): Promise<{
   harness: Harness;
@@ -235,6 +239,93 @@ describe('a worker cannot touch another application’s task', () => {
 
     const betaTasks = harness.engine.tasksFor(beta.id);
     expect(betaTasks.map((task) => String(task.id))).not.toContain(String(alphaTask.id));
+  });
+});
+
+describe('dispatch and the worker VM', () => {
+  it('refuses a claim when the worker VM is not ready, naming why', async () => {
+    const { harness, alpha } = await platform();
+    await harness.createTask(alpha);
+    const worker = await harness.workerFor(alpha);
+
+    // A dispatcher wired to a power control that refuses: the manual-stop case, in miniature.
+    const dispatcher = new OrchestratingDispatcher({
+      engine: harness.engine,
+      applications: harness.applications,
+      clock: harness.clock,
+      budget: budgetPolicy({ pricing: UNPRICED }),
+      ledger: harness.ledger,
+      workspaceRootFor,
+      egressAllowlist: DEFAULT_WORKSPACE_HOSTS,
+      workers: {
+        ensureRunning: async () => ({
+          ready: false,
+          reason: 'manual-stop',
+          detail: 'Worker was stopped by an operator.',
+        }),
+      },
+    });
+
+    const claim = await dispatcher.claim(worker.worker, { requestId: 'r1' });
+    expect(claim.kind).toBe('denied');
+    if (claim.kind === 'denied') {
+      expect(claim.code).toBe('worker-not-ready');
+      expect(claim.detail).toContain('manual-stop');
+    }
+  });
+
+  it('does not wake a worker when there is no work to run', async () => {
+    const { harness, alpha } = await platform();
+    const worker = await harness.workerFor(alpha);
+    const calls: string[] = [];
+
+    const dispatcher = new OrchestratingDispatcher({
+      engine: harness.engine,
+      applications: harness.applications,
+      clock: harness.clock,
+      budget: budgetPolicy({ pricing: UNPRICED }),
+      ledger: harness.ledger,
+      workspaceRootFor,
+      egressAllowlist: DEFAULT_WORKSPACE_HOSTS,
+      workers: {
+        ensureRunning: async (applicationId) => {
+          calls.push(String(applicationId));
+          return { ready: true };
+        },
+      },
+    });
+
+    const claim = await dispatcher.claim(worker.worker, { requestId: 'r1' });
+    expect(claim.kind).toBe('no-work');
+    // Starting a VM and then finding nothing to do is the most avoidable cost in the system.
+    expect(calls).toEqual([]);
+  });
+
+  it('wakes the worker only after a task has been found', async () => {
+    const { harness, alpha } = await platform();
+    await harness.createTask(alpha);
+    const worker = await harness.workerFor(alpha);
+    const calls: string[] = [];
+
+    const dispatcher = new OrchestratingDispatcher({
+      engine: harness.engine,
+      applications: harness.applications,
+      clock: harness.clock,
+      budget: budgetPolicy({ pricing: UNPRICED }),
+      ledger: harness.ledger,
+      workspaceRootFor,
+      egressAllowlist: DEFAULT_WORKSPACE_HOSTS,
+      workers: {
+        ensureRunning: async (applicationId) => {
+          calls.push(String(applicationId));
+          return { ready: true };
+        },
+      },
+    });
+
+    const claim = await dispatcher.claim(worker.worker, { requestId: 'r1' });
+    expect(claim.kind).toBe('claimed');
+    expect(calls).toEqual(['alpha']);
   });
 });
 

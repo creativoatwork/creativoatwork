@@ -44,7 +44,7 @@ spend (which is unbounded by nature and belongs to the budget system, not this t
 | Worker VM | $0.0671/h × 20 h | **$1.34** |
 | Worker VM, if left running | $0.0671/h × 730 h | $49.00 |
 | Persistent disk ×2 apps | $0.10/GB/mo × 60 GB × 2 | **$12.00** |
-| Cloud NAT ×2 | $0.044/h × 730 h × 2 | **$64.24** |
+| Cloud NAT ×2 | $0.0014/h per VM + $0.005/h per IP, × 730 h × 2 | **$9.34** |
 | Cloud NAT data processing | $0.045/GB × ~20 GB | ~$0.90 |
 | Cloud Run | scales to zero; ~43k ticks/mo at minimal CPU | **$0–5** |
 | Cloud Scheduler | 1 job | $0.10 |
@@ -52,16 +52,16 @@ spend (which is unbounded by nature and belongs to the budget system, not this t
 | Secret Manager | ~8 versions, low access volume | ~$0.60 |
 | Cloud Storage | ~5 GB | ~$0.10 |
 | Monitoring / Logging | within free tier | $0 |
-| **Total, workers stopped when idle** | | **≈ $80/month** |
-| **Total, workers left running** | | **≈ $175/month** |
+| **Total, workers stopped when idle** | | **≈ $25/month** |
+| **Total, workers left running** | | **≈ $120/month** |
 
-**The dominant line is Cloud NAT, not compute.** Two NAT gateways cost more than two VMs run 20 hours a
-month. That is why `ROADMAP.md` records the revisit trigger: if NAT dominates, a single shared NAT with
-routing restrictions, or a proxy, is the cheaper design — and it changes the network isolation model,
-which is why it is not a default.
+**Correction:** an earlier version of this table used $0.044/hour for NAT and called it the dominant
+cost. That is the rate for gateways serving more than 32 VMs. At this scale NAT is $0.0014 per VM per
+hour plus $0.005 per IP, so two gateways are ≈ $9/month. **Persistent disk is the dominant fixed cost**,
+not NAT. Full numbers and scenarios are in `docs/cost-model.md`.
 
-With a single test application (one NAT), the figure is roughly **$48/month** idle-heavy, which is the
-number to approve before provisioning.
+With one test application the figure is roughly **$18/month** for that application plus under $1 for the
+control plane — the number to approve before provisioning.
 
 ## 3. Accounts and projects the operator must create
 
@@ -166,7 +166,9 @@ invulnerability.
 
 ## 9. Operational risks, stated
 
-- **Cloud NAT dominates cost** at small scale. Two NAT gateways cost more than two idle-ish VMs.
+- **Persistent disk dominates the idle cost**: $8/month per application for 80 GiB that mostly sits
+  unused. Snapshot-and-delete after long idleness is the only lever, and it trades money for restore
+  time.
 - **Egress allowlisting is coarse.** CIDR lists for GitHub and CDN-fronted registries admit more than
   the intended host, and they rot. Documented in `docs/m3a-provisioning.md` §B4.
 - **The metadata server is reachable inside the sandbox.** An agent can obtain its own worker's identity

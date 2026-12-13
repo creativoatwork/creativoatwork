@@ -45,7 +45,9 @@ export type DispatchDenyCode =
   | 'task-not-in-application'
   | 'lease-held-elsewhere'
   /** The worker's authenticated cloud project disagrees with the application record. */
-  | 'identity-binding-mismatch';
+  | 'identity-binding-mismatch'
+  /** The worker's VM is not running and may not be started automatically. */
+  | 'worker-not-ready';
 
 export type ClaimOutcome =
   | { readonly kind: 'claimed'; readonly job: ExecutionJob; readonly duplicate: boolean }

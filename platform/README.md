@@ -25,6 +25,9 @@ platform/
     worker-identity-m3.md HMAC review and the Google identity-token replacement
     repository-policy.md  project invariant vs. repository policy
     model-integration.md  provider contracts, permissions, usage, termination
+    adr-001-vm-lifecycle.md
+                          one VM per application, stopped by default; state machine, safe shutdown
+    cost-model.md         prices, sizing, and scenarios for 1, 5 and 10 applications
     operations.md         inventory, cost, IAM list, secrets, deploy, rollback
     security-architecture-review-2026-12-13.md
                           why a shared Firebase project is not a boundary
@@ -37,17 +40,21 @@ platform/
   src/budget/            policy, pricing, ledger, guard
   src/execution/         the per-application execution context
   src/reliability/       checkpoints
+  src/worker/lifecycle.ts   VM states; the manual-stop invariant lives here
+  src/worker/shutdown.ts    ordered shutdown that refuses to power off unsaved work
+  src/worker/supervisor.ts  start/stop/restart, fleet limits, dispatch integration
+  src/budget/fleet.ts       VM-hours, monthly ceilings, concurrency
   src/ports.ts           the seamed boundaries
   src/orchestrator/      events, replay, engine, workspace guard, retry
   src/adapters/          logs, runtime, git, secrets, artifacts, integrations, file stores
   scripts/scan-secrets.mjs
                          the self-tested secret scan CI runs
-  tests/                 723 local tests (unit, integration, isolation, identity, dispatch)
+  tests/                 789 local tests (unit, integration, isolation, identity, dispatch)
   tests/integration/emulator/
                          12 tests against the Firestore emulator, run separately
 ```
 
-## Status — M2 reviewed, M3-A prepared, nothing deployed
+## Status — worker lifecycle designed, nothing deployed
 
 The orchestration engine exists and has been independently reviewed. Four defects were found and
 fixed, and worker identity has a production implementation. No cloud resource has been created and
@@ -61,9 +68,10 @@ nothing has been deployed; `docs/m3a-provisioning.md` is the specification an op
 | Containment: a cross-application job quarantines the offender and raises an alert | Real GitHub App installation tokens |
 | Agent routers and a real subprocess executor with timeouts and a wire contract | Real model CLIs wired to `opencode`, `codex`, `claude` |
 | Budgets: four scopes, integer micro-USD, configurable pricing, no invented prices | A dashboard at `/devagentmanager` |
-| Checkpoints, integration adapters, 723 tests, 12 emulator tests | CI has never actually run on GitHub |
+| Checkpoints, integration adapters, worker lifecycle, 789 tests | CI has never actually run on GitHub |
 | Google identity-token verification for workers, tested against a real RSA key | Nothing is wired to it: no GCE worker exists |
 | A provisioning specification an operator can follow (27 checklist items) | Any provisioned resource |
+| Worker VM lifecycle: stopped by default, manual stop wins, safe shutdown, fleet limits | A real VM. The lifecycle is tested against a fake controller. |
 
 **The architecture is decided.** One managed application owns one Firebase project, DAM has its own,
 and the operator provisions both; the platform verifies rather than creates. The registry refuses a
@@ -76,7 +84,7 @@ status.
 ```bash
 cd platform
 npm install
-npm run verify        # typecheck + 723 tests: unit, local integration, isolation, identity, dispatch
+npm run verify        # typecheck + 789 tests: unit, integration, isolation, identity, dispatch, lifecycle
 npm run test:emulator # 12 tests against the Firestore emulator (needs a JDK)
 npm run scan:secrets  # scans every tracked file under platform/
 npm run security      # secret scan + runtime dependency audit

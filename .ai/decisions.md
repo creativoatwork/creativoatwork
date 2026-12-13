@@ -6,6 +6,49 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — ADR-001: one VM per application, stopped by default
+
+**Decision.** Each managed application gets its own Compute Engine VM, which exists but is powered off
+unless there is authorized work. Automatic start is permitted only from `idle-stopped`; a manual stop
+moves the worker to `stopped`, which no automatic transition may leave. Also correcting the Cloud NAT
+price used in the M3-A cost table.
+
+**Reasoning.** A continuously running worker costs ≈ $49/month in compute before disk, NAT or tokens,
+for a workload that is idle most of the day. Deleting workers aggressively solves the cost and breaks
+the thing that makes an agent useful — a warm `node_modules` and git store. Stopping the VM keeps the
+disk and drops the compute, so a resume is 30–60 seconds and the idle cost is the disk alone.
+
+**The invariant is a state, not a flag.** `stopped` and `idle-stopped` are different states, so "who
+stopped this" cannot disagree with the state, and `mayAutoStart()` is three lines no second code path
+can forget to consult. A boolean `manualStop` field would have been one more thing to keep in sync.
+
+**A maximum runtime drains rather than kills.** Interrupting an agent mid-write wastes the tokens
+already spent and can leave a half-applied change; a phase boundary is the safe point. The same
+principle governs cost limits: a ceiling refuses the next phase and never kills the current one.
+
+**A shutdown that cannot verify persistence does not power off.** Nine ordered steps, and verification
+is a decision rather than a step: a worker that reports "safely stopped" after losing a checkpoint is
+worse than one that stayed up, because the platform would schedule the next task onto a machine that
+lied about its state.
+
+**The correction, stated plainly.** The M3-A documents said Cloud NAT cost $0.044/hour and dominated the
+bill. That is the rate above 32 VMs. At this scale it is $0.0014 per VM per hour plus $0.005 per address,
+≈ $4.7/month, so **persistent disk is the dominant idle cost** at ≈ $8/month per application. The
+earlier figure was wrong; `platform/docs/cost-model.md` replaces it, and the correction is recorded
+rather than quietly edited.
+
+**What this rules out.** No shared VM, workspace, credentials or logs between applications. No
+auto-start after a manual stop, ever, by any configuration. No deletion of persistent data during
+shutdown. No privileged Docker socket inside a worker.
+
+**Verification.** Lifecycle, shutdown, supervisor and fleet behaviour are implemented and tested
+locally: `tests/worker-lifecycle.test.ts`, `worker-shutdown.test.ts`, `worker-supervisor.test.ts`,
+`fleet-cost.test.ts`, plus dispatcher integration. `npm run verify` → 24 files, 789 tests. The VM half
+is design only: no resource exists, and the metadata block, egress allowlist and IAM independence remain
+`cloud-required` in the isolation manifest until T1–T10 are recorded.
+
+---
+
 ## 2026-12-13 — M2 review: four defects fixed, identity replaced, repository rule becomes policy
 
 **Decision.** Independent review of M2 found four genuine defects and two documentation

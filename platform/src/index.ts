@@ -317,6 +317,8 @@ export {
   OrchestratingDispatcher,
   type DispatcherOptions,
   type SecurityAlert,
+  type WorkerPowerControl,
+  type WorkerPowerResult,
 } from './dispatch/dispatcher.ts';
 
 export {
@@ -351,3 +353,66 @@ export {
   type FileApplicationRegistryOptions,
 } from './adapters/file-applications.ts';
 export { FileUsageLedger } from './adapters/file-ledger.ts';
+
+// --- Worker VM lifecycle and fleet cost controls ------------------------------------------------
+
+export {
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_MAX_RUNTIME_MS,
+  WORKER_STATES,
+  applyLifecycleEvent,
+  canTransitionWorker,
+  describeWorkerState,
+  evaluateLifecycle,
+  initialLifecycle,
+  isPowered,
+  isStopped,
+  mayAutoStart,
+  refusalForStart,
+  type ActiveExecution,
+  type LifecycleAction,
+  type LifecycleEvent,
+  type StartRefusal,
+  type StopReason,
+  type WorkerLifecycle,
+  type WorkerMode,
+  type WorkerState,
+} from './worker/lifecycle.ts';
+
+export {
+  DEFAULT_GRACE_MS,
+  safeShutdown,
+  type ShutdownFailure,
+  type ShutdownOptions,
+  type ShutdownReport,
+  type ShutdownSteps,
+} from './worker/shutdown.ts';
+
+export {
+  InMemoryLifecycleStore,
+  WorkerSupervisor,
+  type EnsureReason,
+  type EnsureRunningResult,
+  type FleetSpendSource,
+  type LifecycleStore,
+  type StartOutcome,
+  type VmController,
+  type WorkerSupervisorOptions,
+} from './worker/supervisor.ts';
+
+export {
+  DEFAULT_FLEET_POLICY,
+  REFERENCE_VM_PRICING,
+  UNPRICED_VMS,
+  evaluateFleet,
+  runningTaskPolicy,
+  vmCostMicros,
+  type FleetDecision,
+  type FleetDenyReason,
+  type FleetPolicy,
+  type FleetUsage,
+  type RunningTaskPolicy,
+  type VmCostResult,
+  type VmPrice,
+  type VmPricing,
+} from './budget/fleet.ts';

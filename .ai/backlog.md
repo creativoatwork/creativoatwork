@@ -4,30 +4,28 @@ Known gaps and candidate work, roughly by priority. Not a task tracker for in-fl
 
 ## platform/ — DEV AGENT MANAGER
 
-M2 reviewed and accepted; M3-A prepared. Nothing is provisioned and nothing is deployed.
+M2 reviewed; M3-A specified; the worker lifecycle architecture decided (ADR-001). Nothing provisioned.
 
-- **Blocked on the operator.** `platform/docs/m3a-provisioning.md` F1–F27 and an approved budget
-  (≈ $48/month for one test application, ≈ $80 for the two the negative tests need) are the gate on
-  M3-B. No code depends on the answer.
-- **Cloud NAT dominates the cost**, not compute: two gateways cost more than two VMs run 20 h/month.
-  Recorded as a revisit trigger; changing it changes the network isolation model.
-- **Egress allowlisting is coarse and rots.** CIDR lists for GitHub and CDN-fronted registries admit
-  more than the intended host. A secure web proxy is the future fix; until then the compensating
-  control is that a worker holds no credential for anything it should not reach.
+- **Correction to an earlier cost claim.** Cloud NAT costs `$0.0014` per VM per hour at this scale
+  (`$0.044` is the >32-VM rate), so NAT is ≈ $4.7/month per application, not ≈ $32. **Persistent disk
+  is the dominant idle cost** at ≈ $8/month per application. `platform/docs/cost-model.md` supersedes
+  the numbers in `docs/operations.md` §2.
+- **Blocked on the operator.** `platform/docs/m3a-provisioning.md` F1–F27, plus approval of an idle
+  floor of about $8 per application before any work runs.
+- **Cold start is unmeasured.** A stopped VM takes tens of seconds to boot plus agent startup. If a
+  queue of small tasks spends more time starting than working, the idle timeout needs to batch work —
+  measure before tuning.
+- **The metadata block is one `iptables` rule.** If it fails to apply, agents can reach the identity
+  token endpoint. The supervisor must verify it at boot and refuse to work without it; that check is
+  an M3-B2 acceptance criterion, not an assumption.
+- **Snapshot-and-delete is designed but not implemented.** The idle floor stays at $8/application until
+  an archive policy exists for applications idle for weeks.
+- **Spot VMs are tempting and not default.** Up to 91% cheaper, but preemption mid-phase wastes tokens;
+  only after checkpointing is proven under real preemption.
 - **The HMAC worker token is still the default in code.** Google identity verification is implemented
-  and tested; wiring it in is M3-B, and until then a leaked signing key mints tokens for any worker
-  (the operator binding still refuses ones naming another application).
-- **A captured, live identity token works until it expires** (≤ 1 h). Revocation via the binding closes
-  it immediately; both exist and `docs/m3a-acceptance-tests.md` T10 records the sequence rather than
-  claiming instant invulnerability.
-- **The metadata server is reachable inside the sandbox.** An agent can obtain its own worker's
-  identity token. Useful only against the control plane, with the application fixed by binding;
-  nested sandboxing is a future hardening step.
-- **No tested Firestore restore.** Export is planned in M3-B; an untested backup is not a backup.
-- **CI has never run on GitHub**, and branch protection is not configured. The `security-gate` job
-  exists; requiring it is a repository setting only the operator can apply.
-- **A single control plane is a single trust domain for metadata.** It can read every application's
-  task history; it cannot read workspaces or secrets.
+  and tested; wiring it in is M3-B1.
+- **CI has never run on GitHub**, and branch protection is not configured.
+- **No tested Firestore restore.**
 
 ## Security / correctness
 

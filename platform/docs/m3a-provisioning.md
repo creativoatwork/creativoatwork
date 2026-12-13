@@ -310,6 +310,10 @@ gcloud compute instances create "dam-worker-$APP_PROJECT" \
 `--no-address` is the requirement, not a preference: a worker with a public IP is reachable from the
 internet and its token is worth stealing.
 
+**The VM is stopped by default** — see `docs/adr-001-vm-lifecycle.md`. Provisioning creates it and
+leaves it stopped; dispatch starts it. The `--metadata` flags here are the minimum; the supervisor adds
+the per-uid metadata block and process limits at boot.
+
 The data disk is persistent and auto-delete is off, so a recreated VM reattaches the same workspace.
 
 ### B6. Its own IAM

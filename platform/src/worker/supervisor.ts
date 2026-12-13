@@ -1,0 +1,421 @@
+/**
+ * The worker supervisor — the only code allowed to power a VM on or off.
+ *
+ * It owns three things nothing else may touch: the lifecycle state, the VM controller, and the safe
+ * shutdown sequence. Dispatch asks it whether a worker is ready; an operator asks it to start or
+ * stop; a timer asks it to evaluate idleness. All three go through the same transitions, so there is
+ * no second path by which a manual stop could be undone.
+ */
+
+import type { ProjectId, TaskId } from '../ids.ts';
+import type { Clock } from '../ports.ts';
+import { DomainError } from '../domain/task.ts';
+import {
+  applyLifecycleEvent,
+  evaluateLifecycle,
+  initialLifecycle,
+  refusalForStart,
+  type LifecycleAction,
+  type WorkerLifecycle,
+  type WorkerMode,
+} from './lifecycle.ts';
+import {
+  DEFAULT_GRACE_MS,
+  safeShutdown,
+  type ShutdownReport,
+  type ShutdownSteps,
+} from './shutdown.ts';
+import {
+  evaluateFleet,
+  runningTaskPolicy,
+  type FleetPolicy,
+  type FleetUsage,
+} from '../budget/fleet.ts';
+
+/** What the VM provider reports after a start attempt. */
+export type StartOutcome = 'running' | 'booting';
+
+export interface VmController {
+  start(applicationId: ProjectId): Promise<StartOutcome>;
+  stop(applicationId: ProjectId): Promise<void>;
+}
+
+export interface LifecycleStore {
+  load(applicationId: ProjectId): Promise<WorkerLifecycle | null>;
+  save(worker: WorkerLifecycle): Promise<void>;
+  list(): Promise<readonly WorkerLifecycle[]>;
+}
+
+export class InMemoryLifecycleStore implements LifecycleStore {
+  private readonly workers = new Map<string, WorkerLifecycle>();
+
+  async load(applicationId: ProjectId): Promise<WorkerLifecycle | null> {
+    return this.workers.get(String(applicationId)) ?? null;
+  }
+
+  async save(worker: WorkerLifecycle): Promise<void> {
+    this.workers.set(String(worker.applicationId), worker);
+  }
+
+  async list(): Promise<readonly WorkerLifecycle[]> {
+    return [...this.workers.values()];
+  }
+}
+
+export type EnsureReason =
+  | 'manual-stop'
+  | 'manual-mode'
+  | 'quarantined'
+  | 'starting'
+  | 'stopping'
+  | 'failed'
+  | 'not-provisioned'
+  | 'fleet-limit'
+  | 'start-failed';
+
+export type EnsureRunningResult =
+  | { readonly ready: true; readonly startedNow: boolean }
+  | { readonly ready: false; readonly reason: EnsureReason; readonly detail: string };
+
+export interface FleetSpendSource {
+  readonly policy: FleetPolicy;
+  monthSpendMicros(): Promise<number>;
+  applicationSpendMicros(applicationId: ProjectId): Promise<number>;
+}
+
+export interface WorkerSupervisorOptions {
+  readonly store: LifecycleStore;
+  readonly controller: VmController;
+  readonly clock: Clock;
+  readonly fleet?: FleetSpendSource;
+  /** Built per stop, because the shutdown steps are application-specific. */
+  readonly shutdownFor?: (applicationId: ProjectId) => Promise<ShutdownSteps>;
+  readonly graceMs?: number;
+}
+
+export class WorkerSupervisor {
+  constructor(private readonly options: WorkerSupervisorOptions) {}
+
+  async get(applicationId: ProjectId): Promise<WorkerLifecycle | null> {
+    return this.options.store.load(applicationId);
+  }
+
+  async list(): Promise<readonly WorkerLifecycle[]> {
+    return this.options.store.list();
+  }
+
+  /** Registers a worker. The VM is created by the operator; this only records its lifecycle. */
+  async provision(
+    applicationId: ProjectId,
+    options: { readonly mode?: WorkerMode; readonly idleTimeoutMs?: number; readonly maxRuntimeMs?: number } = {},
+  ): Promise<WorkerLifecycle> {
+    const existing = await this.options.store.load(applicationId);
+    if (existing) return existing;
+
+    const provisioned = applyLifecycleEvent(initialLifecycle(applicationId, options), {
+      type: 'provisioned',
+      at: this.options.clock.now(),
+    });
+    await this.options.store.save(provisioned);
+    return provisioned;
+  }
+
+  /**
+   * The one entry point dispatch uses.
+   *
+   * `source: 'automatic'` is refused for a manually stopped worker and for a worker in manual mode.
+   * That refusal is the product requirement — automation must never undo a human decision — and it
+   * lives in the state machine, not here, so no new call site can skip it.
+   */
+  async ensureRunning(
+    applicationId: ProjectId,
+    source: 'automatic' | 'manual',
+  ): Promise<EnsureRunningResult> {
+    const worker = await this.options.store.load(applicationId);
+    if (!worker) {
+      return {
+        ready: false,
+        reason: 'not-provisioned',
+        detail: `No worker is provisioned for ${String(applicationId)}.`,
+      };
+    }
+
+    if (worker.state === 'running') return { ready: true, startedNow: false };
+
+    if (worker.state === 'starting' || worker.state === 'stopping') {
+      return {
+        ready: false,
+        reason: worker.state === 'starting' ? 'starting' : 'stopping',
+        detail: `Worker is ${worker.state}.`,
+      };
+    }
+
+    const refusal = refusalForStart(worker, source);
+    if (refusal !== null) {
+      const reason: EnsureReason =
+        refusal === 'manual-stop'
+          ? 'manual-stop'
+          : refusal === 'manual-mode'
+            ? 'manual-mode'
+            : refusal === 'quarantined'
+              ? 'quarantined'
+              : refusal === 'not-ready'
+                ? 'not-provisioned'
+                : 'failed';
+      return {
+        ready: false,
+        reason,
+        detail: `Worker cannot start automatically: ${refusal}.`,
+      };
+    }
+
+    if (this.options.fleet) {
+      const usage = await this.fleetUsage(applicationId);
+      const decision = evaluateFleet(this.options.fleet.policy, usage);
+      if (!decision.allowed) {
+        return { ready: false, reason: 'fleet-limit', detail: decision.detail };
+      }
+    }
+
+    const now = this.options.clock.now();
+    let starting: WorkerLifecycle;
+    try {
+      starting = applyLifecycleEvent(worker, { type: 'start-requested', source, at: now });
+    } catch (error) {
+      return {
+        ready: false,
+        reason: 'failed',
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+    await this.options.store.save(starting);
+
+    let outcome: StartOutcome;
+    try {
+      outcome = await this.options.controller.start(applicationId);
+    } catch (error) {
+      await this.fail(applicationId, `VM start failed: ${error instanceof Error ? error.message : String(error)}`);
+      return {
+        ready: false,
+        reason: 'start-failed',
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    if (outcome === 'booting') {
+      return {
+        ready: false,
+        reason: 'starting',
+        detail: 'VM is booting; dispatch will retry.',
+      };
+    }
+
+    const running = applyLifecycleEvent(starting, { type: 'started', at: this.options.clock.now() });
+    await this.options.store.save(running);
+    return { ready: true, startedNow: true };
+  }
+
+  async beginExecution(applicationId: ProjectId, taskId: TaskId): Promise<WorkerLifecycle> {
+    const worker = await this.requireLifecycle(applicationId);
+    const next = applyLifecycleEvent(worker, {
+      type: 'execution-started',
+      taskId,
+      at: this.options.clock.now(),
+    });
+    await this.options.store.save(next);
+    return next;
+  }
+
+  async endExecution(applicationId: ProjectId): Promise<WorkerLifecycle> {
+    const worker = await this.requireLifecycle(applicationId);
+    const next = applyLifecycleEvent(worker, {
+      type: 'execution-finished',
+      at: this.options.clock.now(),
+    });
+    await this.options.store.save(next);
+    return next;
+  }
+
+  /**
+   * A manual stop always wins, and it wins by moving the worker to `stopped`, which no automatic
+   * transition may leave.
+   */
+  async manualStop(applicationId: ProjectId): Promise<ShutdownReport> {
+    return this.stopWorker(applicationId, 'manual');
+  }
+
+  async manualStart(applicationId: ProjectId): Promise<EnsureRunningResult> {
+    return this.ensureRunning(applicationId, 'manual');
+  }
+
+  async restart(applicationId: ProjectId): Promise<ShutdownReport> {
+    const report = await this.stopWorker(applicationId, 'manual');
+    if (!report.ok) return report;
+    await this.ensureRunning(applicationId, 'manual');
+    return report;
+  }
+
+  async setMode(applicationId: ProjectId, mode: WorkerMode): Promise<WorkerLifecycle> {
+    const worker = await this.requireLifecycle(applicationId);
+    const next = applyLifecycleEvent(worker, { type: 'set-mode', mode });
+    await this.options.store.save(next);
+    return next;
+  }
+
+  async configure(
+    applicationId: ProjectId,
+    options: { readonly idleTimeoutMs?: number; readonly maxRuntimeMs?: number },
+  ): Promise<WorkerLifecycle> {
+    const worker = await this.requireLifecycle(applicationId);
+    const next = applyLifecycleEvent(worker, { type: 'configured', ...options });
+    await this.options.store.save(next);
+    return next;
+  }
+
+  async quarantine(applicationId: ProjectId, detail: string): Promise<void> {
+    const worker = await this.requireLifecycle(applicationId);
+    await this.options.store.save(applyLifecycleEvent(worker, {
+      type: 'quarantined',
+      detail,
+      at: this.options.clock.now(),
+    }));
+  }
+
+  /**
+   * Applies the time-based rules: idle timeout, maximum runtime.
+   *
+   * Returns the action taken so a caller — the scheduler, the dashboard, a test — can see why a VM
+   * moved. A `drain` is advisory: the stop happens on a later evaluation, once the execution has
+   * finished, because a maximum runtime interrupts at a phase boundary rather than mid-write.
+   */
+  async evaluateAndAct(applicationId: ProjectId): Promise<LifecycleAction> {
+    const worker = await this.options.store.load(applicationId);
+    if (!worker) return { kind: 'none' };
+
+    const action = evaluateLifecycle(worker, this.options.clock.now());
+    if (action.kind === 'stop') {
+      await this.stopWorker(applicationId, action.reason);
+    }
+    return action;
+  }
+
+  /** Evaluates every worker. Called on a timer; never starts anything. */
+  async evaluateAll(): Promise<readonly { applicationId: ProjectId; action: LifecycleAction }[]> {
+    const results: { applicationId: ProjectId; action: LifecycleAction }[] = [];
+    for (const worker of await this.options.store.list()) {
+      results.push({
+        applicationId: worker.applicationId,
+        action: await this.evaluateAndAct(worker.applicationId),
+      });
+    }
+    return results;
+  }
+
+  private async stopWorker(
+    applicationId: ProjectId,
+    reason: 'manual' | 'idle-timeout' | 'max-runtime',
+  ): Promise<ShutdownReport> {
+    const worker = await this.requireLifecycle(applicationId);
+
+    if (worker.state === 'idle-stopped' || worker.state === 'stopped' || worker.state === 'provisioning') {
+      return {
+        ok: true,
+        completed: ['already-stopped'],
+        failedAt: null,
+        detail: null,
+        vmStopRequested: false,
+        hadActiveExecution: false,
+      };
+    }
+
+    const stopping = applyLifecycleEvent(worker, {
+      type: 'stop-requested',
+      reason,
+      at: this.options.clock.now(),
+    });
+    await this.options.store.save(stopping);
+
+    if (this.options.shutdownFor) {
+      const steps = await this.options.shutdownFor(applicationId);
+      const report = await safeShutdown(steps, { graceMs: this.options.graceMs ?? DEFAULT_GRACE_MS });
+      if (!report.ok) {
+        await this.fail(applicationId, report.detail ?? `Shutdown failed at ${report.failedAt ?? 'unknown'}`);
+        return report;
+      }
+      await this.markStopped(applicationId);
+      return report;
+    }
+
+    try {
+      await this.options.controller.stop(applicationId);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await this.fail(applicationId, `VM stop failed: ${detail}`);
+      return {
+        ok: false,
+        completed: [],
+        failedAt: 'stop-vm',
+        detail,
+        vmStopRequested: false,
+        hadActiveExecution: worker.activeExecution !== null,
+      };
+    }
+
+    await this.markStopped(applicationId);
+    return {
+      ok: true,
+      completed: ['stop-vm'],
+      failedAt: null,
+      detail: null,
+      vmStopRequested: true,
+      hadActiveExecution: worker.activeExecution !== null,
+    };
+  }
+
+  private async markStopped(applicationId: ProjectId): Promise<void> {
+    const current = await this.requireLifecycle(applicationId);
+    await this.options.store.save(applyLifecycleEvent(current, {
+      type: 'stopped',
+      at: this.options.clock.now(),
+    }));
+  }
+
+  private async fail(applicationId: ProjectId, detail: string): Promise<void> {
+    const current = await this.requireLifecycle(applicationId);
+    await this.options.store.save(applyLifecycleEvent(current, {
+      type: 'failed',
+      detail,
+      at: this.options.clock.now(),
+    }));
+  }
+
+  /** The store is the authority; there is no in-memory mirror to drift from it. */
+  private async requireLifecycle(applicationId: ProjectId): Promise<WorkerLifecycle> {
+    const worker = await this.options.store.load(applicationId);
+    if (!worker) {
+      throw new DomainError(
+        'WORKER_NOT_PROVISIONED',
+        `No worker is provisioned for ${String(applicationId)}.`,
+      );
+    }
+    return worker;
+  }
+
+  private async fleetUsage(applicationId: ProjectId): Promise<FleetUsage> {
+    const workers = await this.options.store.list();
+    const running = workers.filter(
+      (worker) => worker.state === 'running' || worker.state === 'starting',
+    ).length;
+    if (!this.options.fleet) {
+      return { runningWorkers: running, monthSpendMicros: 0, applicationSpendMicros: 0 };
+    }
+    return {
+      runningWorkers: running,
+      monthSpendMicros: await this.options.fleet.monthSpendMicros(),
+      applicationSpendMicros: await this.options.fleet.applicationSpendMicros(applicationId),
+    };
+  }
+
+  /** Exposed for the drain policy documentation: a limit never kills a phase in flight. */
+  static drainPolicy = runningTaskPolicy;
+}

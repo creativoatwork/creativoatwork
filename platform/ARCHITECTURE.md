@@ -108,21 +108,28 @@ and reasoned about.
 | Writing the event log | Reading project source code |
 | Adjudicating approvals for production actions | Deploying anything |
 
-### 3.2 Worker VM per project (Compute Engine)
+### 3.2 Worker VM per application (Compute Engine), stopped by default
 
-One VM per managed project, created on demand, stopped when idle.
+One VM per managed application, in that application's own project. It exists but is **powered off
+unless there is authorized work**. Full rationale, state machine and cost model:
+`docs/adr-001-vm-lifecycle.md` and `docs/cost-model.md`.
 
-- Dedicated boot+data disk, mounted at `/srv/dam/<projectId>`. The workspace is the only thing that
-  persists between tasks, which is why a VM was chosen over a per-task container: a cold container
-  would have to restore `node_modules` and a git checkout on every run.
-- Its own Linux identity. Agents run as an unprivileged user whose home is the workspace; the
-  supervisor runs as a second user with no ability to reach another project's disk.
-- Its own service account, `dam-worker-<project>-<suffix>@`. Bound to exactly: its own secret names,
-  its own artifact bucket prefix, and the GitHub repository it manages. Not bound to Firestore.
-- No external IP. Egress through Cloud NAT with an allowlist: `github.com`, `api.github.com`,
-  `codeload.github.com`, `registry.npmjs.org`, the model API hosts, and the control plane.
-- A VPC firewall rule denies all traffic between worker VMs. The only thing a worker can reach on the
-  network is the internet allowlist and the control plane.
+- Dedicated boot+data disk at `/srv/dam/<applicationId>`. The workspace persists across stops, which is
+  what makes a resume 30–60 seconds rather than a cold `npm install`.
+- Its own Linux identity. The **trusted supervisor** runs as one user; **untrusted agents** run as
+  another, under `systemd-run` with `MemoryMax`, `CPUQuota`, `TasksMax` and `RuntimeMax`.
+- Its own service account, `dam-worker-<application>`, bound to its own secrets and bucket only.
+- No external IP. Egress through Cloud NAT with an allowlist. VPC rules deny all ingress and all
+  traffic between worker VMs.
+- **The metadata server is blocked for the agent uid** (`iptables -m owner --uid-owner dam-agent
+  -d 169.254.169.254 -j REJECT`). The supervisor fetches the identity token once, before starting an
+  agent, and never puts it in the agent's environment.
+- No Docker socket is mounted. Agents do not get container runtime access on the host.
+
+Lifecycle: `idle-stopped → starting → running → stopping → idle-stopped`, with a manual stop landing in
+`stopped`, which no automatic transition may leave. Idle timeout and maximum runtime are per
+application. A maximum runtime **drains** an active execution rather than killing it.
+
 
 ### 3.3 Why not Cloud Run jobs for execution
 
@@ -243,9 +250,9 @@ budget; these exist to show orders of magnitude, not to be quoted.
 
 | Component | Basis | Approx. cost |
 |---|---|---|
-| Compute Engine worker, `e2-standard-2` | $0.067/h while running | ~$49/mo per project if run 24/7; near zero if auto-stopped between cycles |
-| Persistent disk per project | 20 GB standard | ~$0.80/mo |
-| Cloud NAT | $0.044/h + $0.045/GB | ~$32/mo shared across workers + egress |
+| Compute Engine worker, `e2-standard-2` | $0.0671/h while **running** | $2/mo at 1 h/day · $8 at 4 h/day · $32 at 16 h/day |
+| Persistent disk per application | 80 GiB `pd-balanced` | **$8.00/mo whether or not the VM runs** |
+| Cloud NAT | $0.0014/h per VM + $0.005/h per IP + $0.045/GiB | ≈ $4.7/mo at 24/7, ≈ $0.2–3 if lifecycle-managed |
 | Cloud Run control plane | per vCPU-second, scales to zero | a few dollars at one tick/minute |
 | Cloud Scheduler | $0.10/job/mo (3 free) | ~$0 |
 | Firestore `dam` | 50k reads / 20k writes per day free | $0 at this volume; $0.06/100k reads beyond |
@@ -253,10 +260,13 @@ budget; these exist to show orders of magnitude, not to be quoted.
 | Cloud Storage (artifacts) | $0.020/GB/mo | cents to a few dollars |
 | Model spend | DeepSeek / Claude / Codex | the dominant variable cost, and the one to cap |
 
-**The variable cost that matters is model tokens**, not infrastructure. A correction loop is the
-expensive case: three attempts × (implement + review + verify) on a large repository. `maxAttempts`
-exists as a spend control as much as a correctness one, and the roadmap adds a per-project daily
-token budget before unattended operation is enabled.
+**Model tokens dominate**: 60–90% of the total at every usage tier, against an idle infrastructure
+floor of ≈ $8 per application. `docs/cost-model.md` has the full scenarios for 1, 5 and 10
+applications; `budget/fleet.ts` enforces the ceilings before a VM is started, because Google billing
+budgets notify rather than stop.
+
+The single largest lever is **not calling models that are not needed** — skipping review on trivial
+tasks costs nothing and saves more than every infrastructure optimisation combined.
 
 ## 8. Operational trade-offs, accepted explicitly
 
@@ -386,3 +396,26 @@ The M2 review found four defects, each fixed with a regression test:
 | `claim` did not reconcile the authenticated cloud project with the record | A stale binding after a project migration would dispatch work with a mismatched context | `identity-binding-mismatch` denial |
 | Registration trusted the `StackProfile` type | A registry fed from an HTTP body could record a language no gate can run | `validateStack`, `invalid-stack` |
 | The executor killed only the direct child | A grandchild process survived a timeout, leaving an invisible CPU leak | Spawn `detached`, signal the process group; tested with a real grandchild |
+
+## 12. Worker lifecycle (ADR-001)
+
+`src/worker/lifecycle.ts`, `src/worker/shutdown.ts`, `src/worker/supervisor.ts` and
+`src/budget/fleet.ts` implement the decision in `docs/adr-001-vm-lifecycle.md`.
+
+| Concern | Where |
+|---|---|
+| States and transitions | `lifecycle.ts`, eight states, `idle-stopped` vs `stopped` is the load-bearing distinction |
+| Idle timeout, maximum runtime | `evaluateLifecycle()` — a maximum runtime **drains** an active execution |
+| Safe shutdown, nine ordered steps | `shutdown.ts` — verification failure leaves the VM running |
+| Start/stop/restart/mode, fleet limits | `supervisor.ts` |
+| VM-hours, monthly ceilings, concurrency | `fleet.ts` |
+| Dispatch integration | `dispatcher.ts` consults `workers.ensureRunning()` **after** finding a task, so an idle fleet never wakes for nothing |
+| Dashboard vocabulary | `describeWorkerState()` produces exactly the statuses the operator must distinguish |
+
+Two properties are worth naming because they are enforced, not documented:
+
+1. **A manual stop survives automatic dispatch.** Automatic start is permitted only from
+   `idle-stopped`; a manual stop lands in `stopped`, and the guard lives in the state machine so no
+   second call path can bypass it.
+2. **A shutdown that cannot persist does not power off.** A worker that reports "safely stopped" after
+   losing a checkpoint is worse than one that stayed up.

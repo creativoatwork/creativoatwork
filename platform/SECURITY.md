@@ -13,7 +13,7 @@ Read alongside `PROJECT_ISOLATION.md`, which covers the cross-project case in de
 | Application ↔ application | Nothing | See `PROJECT_ISOLATION.md` |
 | Worker ↔ internet | Cloud NAT allowlist | Everything not on the list |
 | Project ↔ project | Nothing | See `PROJECT_ISOLATION.md` |
-| Agent ↔ platform | An unprivileged process in one sandbox | The scheduler, secrets, other projects |
+| Agent ↔ platform | An unprivileged process in one sandbox, as a distinct uid from the supervisor | The scheduler, secrets, other projects, the metadata server |
 
 **Topology is decided.** One managed application owns exactly one Firebase/Google Cloud project, and
 DEV AGENT MANAGER has its own, separate from the studio's. The platform does not create projects: the
@@ -193,3 +193,28 @@ decided to print.
 This is a private platform for one operator. Security reports go to the operator directly; there is no
 bug bounty and no public disclosure process, because there is no public surface beyond the gated
 dashboard.
+
+## 11. The supervisor / agent boundary (ADR-001)
+
+The trusted/untrusted split is explicit and enforced per process:
+
+| Asset | Supervisor (trusted) | Agent (untrusted) |
+|---|---|---|
+| Identity token | Fetched once at boot, held in memory | **Blocked from the metadata server** by `iptables -m owner --uid-owner dam-agent -d 169.254.169.254 -j REJECT` |
+| Model keys | Injected per invocation into the child's environment | Sees only the invocation it was given |
+| GitHub token | Minted by the control plane, injected via a temporary credential helper | Cannot read the helper file of another run |
+| Host filesystem | Root-owned configuration outside the workspace | Workspace only; `HOME` is the workspace |
+| Other processes | Owns them | Restricted by `systemd-run` unit: `MemoryMax`, `CPUQuota`, `TasksMax`, `RuntimeMax` |
+| Container runtime | Not used | **No Docker socket is mounted.** No host daemon access. |
+
+**Why the metadata block matters.** Without it, an agent that can make an HTTP request can fetch its own
+worker's identity token and use it against the control plane. The token is scoped to one application by
+the operator binding, so the blast radius is one application — but a token an agent can hold is a token
+an agent can leak into a commit, and blocking it removes a whole class of incident.
+
+**The block is a single firewall rule, and that is a risk.** If it fails to apply, the guarantee is
+absent. The supervisor must verify it at boot and refuse to start work when it is missing; that check is
+part of M3-B2's acceptance criteria, not an assumption.
+
+**Not claimed:** none of the rows above is verified against a real VM yet. They are the design, and
+`PROJECT_ISOLATION.md` §5 keeps the cloud-required checks marked as such.

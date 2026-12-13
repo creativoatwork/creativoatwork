@@ -129,24 +129,24 @@ cd platform && npm run scan:secrets   # every tracked file, no findings
 **Not met, and not claimable:** the checklist is unticked. Every isolation check that needs a real
 project remains `cloud-required` in the manifest.
 
-## M3-B — Provisioning and isolated execution
+## M3-B — Provisioning and the worker lifecycle
 
-Blocked on the operator completing `docs/m3a-provisioning.md` F1–F27 and approving ≈ $48–80/month.
-Then:
+The architecture for this milestone changed: one dedicated VM per application, **stopped by default**.
+`docs/adr-001-vm-lifecycle.md` records the decision; `docs/cost-model.md` the economics.
 
-- The HTTP control-plane handler over the M2 dispatcher: `/internal/claim`, `/internal/run`,
-  `/internal/heartbeat`, `/internal/gates`, `/internal/repositories/token`, `/v1/*`.
-- Worker identity switched to Google identity tokens; the HMAC path removed after the migration window.
-- The worker image: OS user per application, `dam-agent-<provider>` shims, pinned provider CLIs.
-- `ComputeEngineRuntime` implementing `RuntimeProvider`, keeping the workspace scope check.
-- `SecretManagerBroker` with `inject()` only.
-- GitHub App installation tokens minted by the control plane, delivered over the authenticated channel,
-  never in a job.
-- A second test application, because cross-project isolation cannot be demonstrated against one.
+Blocked on the operator completing `docs/m3a-provisioning.md` F1–F27 and approving the idle floor
+(≈ $8/application for disks, plus < $1 for the control plane).
 
-**Acceptance — `docs/m3a-acceptance-tests.md` T1–T10, all passing with recorded evidence.** No agent
-execution is authorized before that. "Provisioned" is not "isolated"; only the tests make that claim,
-and only when their output is pasted into the document.
+| Step | Contents | Acceptance |
+|---|---|---|
+| **B1 — Control plane over the wire** | HTTP handler over the M2 dispatcher; Google identity tokens replace HMAC; ordering, timeouts, idempotency | Acceptance tests T1, T2, T8, T9 |
+| **B2 — VM lifecycle service** | `VmController` over Compute Engine; supervisor wired to dispatch; per-uid metadata block; `systemd-run` limits | A manual stop survives an automatic dispatch; the metadata block is verified from an agent process |
+| **B3 — Safe shutdown and recovery** | Real checkpoint, git and artifact persistence; verification; kill/restart scenarios | A shutdown with a failing checkpoint leaves the VM running, with the reason recorded |
+| **B4 — Cost controls and dashboard** | Fleet limits, VM-hour accounting, the worker panel, alerts | A ceiling refuses a start; the dashboard distinguishes the eight worker states |
+| **B5 — Real-cloud acceptance** | `docs/m3a-acceptance-tests.md` T1–T10 **plus** three lifecycle tests: authorized work starts a stopped VM; a manual stop is not overridden; a failed checkpoint keeps the VM running | All thirteen pass with evidence pasted into the document |
+
+**Acceptance is evidence, not configuration.** "Provisioned" is not "isolated", and "stopped" is not
+"safe to stop". Only the recorded tests make either claim.
 
 **Not in scope.** Production deploys. Staging only, and only with an approval record.
 

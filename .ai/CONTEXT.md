@@ -71,7 +71,8 @@ platform/src/adapters/       the local JSONL event log, clock, ids
 platform/tests/              551 tests
 ```
 
-**Status.** M2 reviewed and accepted; M3-A prepared. The orchestration engine (registration, worker
+**Status.** M2 reviewed and accepted; M3-A prepared; the worker lifecycle decided (ADR-001: one
+dedicated VM per application, stopped by default). The orchestration engine (registration, worker
 identity, dispatch, executors, budgets, checkpoints, adapters, CI) exists and the review fixed four
 defects. M3-A is a provisioning specification only: no resource exists. The operator creates the
 projects; the platform holds no project-creation authority. M1 delivered the core plus the
@@ -90,7 +91,7 @@ design was rejected because a Firestore database is not an IAM boundary —
 `platform/docs/security-architecture-review-2026-12-13.md` records why, and
 `platform/ARCHITECTURE.md` §2 records the rule.
 
-**Verification.** `cd platform && npm run verify` — typecheck plus 723 tests (unit, local integration,
+**Verification.** `cd platform && npm run verify` — typecheck plus 789 tests (unit, local integration,
 isolation, identity, dispatch, budgets, checkpoints, integrations), including a 441-case
 cross-project denial matrix. `npm run test:emulator` adds 12 tests against the Firestore emulator and
 needs a JDK. `npm run scan:secrets` scans every tracked file. The root `npm run build` still prints

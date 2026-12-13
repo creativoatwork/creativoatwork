@@ -43,11 +43,11 @@ stopped refusing. It does not mean a kernel, firewall or cloud IAM is enforcing 
 | Layer | Mechanism | Status |
 |---|---|---|
 | Project | One application, one Firebase/Google Cloud project; DAM has its own | Registry enforces uniqueness — **local proof**. IAM independence is **cloud-required (M3)** |
-| Compute | One Compute Engine VM per application; no shared kernel | Planned (M3) |
-| OS identity | Dedicated unprivileged user per application | Planned (M3) |
+| Compute | One Compute Engine VM per application; no shared kernel, stopped by default | Design + local lifecycle proof (`worker/lifecycle.ts`); VM is **M3-B** |
+| OS identity | Dedicated unprivileged user per application, plus a **separate uid for agents** and `systemd-run` limits | Design (**M3-B**); process-group termination is proven locally |
 | Filesystem | Own disk mounted at `/srv/dam/<applicationId>` | Local proof: `LocalRuntime` refuses an unregistered application and a repository outside the sandbox |
 | Cloud identity | `dam-worker-<application>` service account bound only to its own secrets and bucket | Planned (M3) |
-| Network | No external IP; NAT egress allowlist; VPC rule denying VM-to-VM traffic | Planned (M3). The allowlist *decision* is checked locally; there is no firewall. |
+| Network | No external IP; NAT egress allowlist; VPC rule denying VM-to-VM traffic; **metadata server blocked for the agent uid** | Design (**M3-B**). The allowlist *decision* is checked locally; there is no firewall. |
 | Credentials | GitHub App installation token per repository, ~1 hour lifetime | Local proof of the checks; the App is M3 |
 | Secrets | One secret per credential; `inject`-only API with no way to read a value | Local proof: `FileSecretBroker` |
 | Data | One database, one principal; every client read and write denied | Rules emulator-verified; worker IAM is M3 |

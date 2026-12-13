@@ -1,0 +1,377 @@
+/**
+ * The supervisor: the only code that may power a VM on or off.
+ *
+ * The requirement this file exists to prove: dispatch asks to run work, the supervisor may start the
+ * VM, but a manual stop is never undone by that path.
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  InMemoryLifecycleStore,
+  WorkerSupervisor,
+  projectId,
+  taskId,
+  type FleetPolicy,
+  type ProjectId,
+  type ShutdownSteps,
+  type StartOutcome,
+  type VmController,
+} from '../src/index.ts';
+import { ManualClock } from './support/doubles.ts';
+
+const APP = projectId('alpha');
+
+class FakeVm implements VmController {
+  readonly starts: string[] = [];
+  readonly stops: string[] = [];
+  outcome: StartOutcome = 'running';
+  failStart: Error | null = null;
+  failStop: Error | null = null;
+
+  async start(applicationId: string): Promise<StartOutcome> {
+    if (this.failStart) throw this.failStart;
+    this.starts.push(applicationId);
+    return this.outcome;
+  }
+
+  async stop(applicationId: string): Promise<void> {
+    if (this.failStop) throw this.failStop;
+    this.stops.push(applicationId);
+  }
+}
+
+interface Harness {
+  readonly supervisor: WorkerSupervisor;
+  readonly vm: FakeVm;
+  readonly clock: ManualClock;
+  readonly store: InMemoryLifecycleStore;
+}
+
+function harness(
+  options: {
+    readonly policy?: FleetPolicy;
+    readonly monthSpend?: number;
+    readonly applicationSpend?: number;
+    readonly shutdownFor?: (applicationId: ProjectId) => Promise<ShutdownSteps>;
+  } = {},
+): Harness {
+  const clock = new ManualClock();
+  const store = new InMemoryLifecycleStore();
+  const vm = new FakeVm();
+  const supervisor = buildSupervisor({ clock, store, vm, options });
+  return { supervisor, vm, clock, store };
+}
+
+function buildSupervisor(input: {
+  clock: ManualClock;
+  store: InMemoryLifecycleStore;
+  vm: FakeVm;
+  options: {
+    policy?: FleetPolicy;
+    monthSpend?: number;
+    applicationSpend?: number;
+    shutdownFor?: (applicationId: ProjectId) => Promise<ShutdownSteps>;
+  };
+}): WorkerSupervisor {
+  return new WorkerSupervisor({
+    store: input.store,
+    controller: input.vm,
+    clock: input.clock,
+    ...(input.options.policy
+      ? {
+          fleet: {
+            policy: input.options.policy,
+            monthSpendMicros: async () => input.options.monthSpend ?? 0,
+            applicationSpendMicros: async () => input.options.applicationSpend ?? 0,
+          },
+        }
+      : {}),
+    ...(input.options.shutdownFor ? { shutdownFor: input.options.shutdownFor } : {}),
+  });
+}
+
+describe('starting', () => {
+  it('provisions a worker as automatically stopped', async () => {
+    const { supervisor } = harness();
+    const worker = await supervisor.provision(APP);
+    expect(worker.state).toBe('idle-stopped');
+    expect(worker.mode).toBe('automatic');
+  });
+
+  it('starts an idle-stopped worker for dispatch', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result).toEqual({ ready: true, startedNow: true });
+    expect(vm.starts).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('running');
+  });
+
+  it('does not start a worker that is already running', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+    const second = await supervisor.ensureRunning(APP, 'automatic');
+
+    expect(second).toEqual({ ready: true, startedNow: false });
+    expect(vm.starts).toHaveLength(1);
+  });
+
+  it('reports a booting VM as not ready rather than claiming it is running', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    vm.outcome = 'booting';
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('starting');
+    expect((await supervisor.get(APP))?.state).toBe('starting');
+  });
+
+  it('marks a failed start as failed rather than leaving it starting', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    vm.failStart = new Error('quota exceeded');
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('start-failed');
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+
+  it('refuses to start a worker that was never provisioned', async () => {
+    const { supervisor, vm } = harness();
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('not-provisioned');
+    expect(vm.starts).toEqual([]);
+  });
+});
+
+describe('a manual stop wins', () => {
+  it('refuses an automatic start after an operator stopped the worker', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+
+    const report = await supervisor.manualStop(APP);
+    expect(report.ok).toBe(true);
+    expect((await supervisor.get(APP))?.state).toBe('stopped');
+    expect(vm.stops).toEqual(['alpha']);
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('manual-stop');
+    // The critical assertion: the VM was not touched.
+    expect(vm.starts).toHaveLength(1);
+  });
+
+  it('lets the operator start it again', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+    await supervisor.manualStop(APP);
+
+    const result = await supervisor.ensureRunning(APP, 'manual');
+    expect(result.ready).toBe(true);
+    expect(vm.starts).toHaveLength(2);
+  });
+
+  it('refuses automatic starts in manual mode', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    await supervisor.setMode(APP, 'manual');
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('manual-mode');
+    expect(vm.starts).toEqual([]);
+  });
+
+  it('restarts by stopping and starting in one operation', async () => {
+    const { supervisor, vm } = harness();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+
+    const report = await supervisor.restart(APP);
+    expect(report.ok).toBe(true);
+    expect(vm.stops).toEqual(['alpha']);
+    expect(vm.starts).toHaveLength(2);
+    expect((await supervisor.get(APP))?.state).toBe('running');
+  });
+});
+
+describe('fleet limits', () => {
+  const policy: FleetPolicy = {
+    monthlyCeilingMicros: 10_000_000,
+    perApplicationCeilingMicros: 5_000_000,
+    maxConcurrentWorkers: 1,
+  };
+
+  it('refuses to start when the concurrency limit is reached', async () => {
+    const clock = new ManualClock();
+    const store = new InMemoryLifecycleStore();
+    const vm = new FakeVm();
+    const supervisor = buildSupervisor({ clock, store, vm, options: { policy } });
+
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+
+    const other = projectId('beta');
+    await supervisor.provision(other);
+    const result = await supervisor.ensureRunning(other, 'automatic');
+
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('fleet-limit');
+    expect(vm.starts).toEqual(['alpha']);
+  });
+
+  it('refuses to start when the monthly ceiling is reached', async () => {
+    const { supervisor, vm } = harness({ policy, monthSpend: 10_000_000 });
+    await supervisor.provision(APP);
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('fleet-limit');
+    expect(vm.starts).toEqual([]);
+  });
+
+  it('refuses to start when the application ceiling is reached', async () => {
+    const { supervisor, vm } = harness({ policy, applicationSpend: 5_000_000 });
+    await supervisor.provision(APP);
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    expect(vm.starts).toEqual([]);
+  });
+});
+
+describe('idle and maximum runtime', () => {
+  it('stops an idle worker and returns it to automatically stopped', async () => {
+    const { supervisor, vm, clock } = harness();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+
+    clock.advance(11 * 60 * 1000); // past the default 10 minute idle timeout
+    const action = await supervisor.evaluateAndAct(APP);
+
+    expect(action.kind).toBe('stop');
+    expect(vm.stops).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('idle-stopped');
+  });
+
+  it('does not stop a worker that is executing', async () => {
+    const { supervisor, vm, clock } = harness();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+    await supervisor.beginExecution(APP, taskId('task_0001'));
+
+    clock.advance(11 * 60 * 1000);
+    const action = await supervisor.evaluateAndAct(APP);
+
+    expect(action.kind).toBe('none');
+    expect(vm.stops).toEqual([]);
+  });
+
+  it('drains instead of stopping when the maximum runtime passes mid-execution', async () => {
+    const { supervisor, vm, clock } = harness();
+    await supervisor.provision(APP, { maxRuntimeMs: 60_000 });
+    await supervisor.ensureRunning(APP, 'automatic');
+    await supervisor.beginExecution(APP, taskId('task_0001'));
+
+    clock.advance(61_000);
+    const action = await supervisor.evaluateAndAct(APP);
+
+    expect(action.kind).toBe('drain');
+    expect(vm.stops).toEqual([]);
+    expect((await supervisor.get(APP))?.state).toBe('running');
+  });
+
+  it('records execution start and finish so idle time is measured from work, not from boot', async () => {
+    const { supervisor, clock } = harness();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+
+    clock.advance(9 * 60 * 1000);
+    await supervisor.beginExecution(APP, taskId('task_0001'));
+    clock.advance(9 * 60 * 1000);
+    await supervisor.endExecution(APP);
+
+    // 18 minutes since boot but only 0 since the execution finished.
+    const action = await supervisor.evaluateAndAct(APP);
+    expect(action.kind).toBe('none');
+  });
+});
+
+describe('safe shutdown integration', () => {
+  it('does not power the VM off when the checkpoint step fails', async () => {
+    const { supervisor, vm } = harness({
+      shutdownFor: async () => ({
+        stopAccepting: async () => undefined,
+        activeExecution: async () => null,
+        waitForCompletion: async () => 'completed',
+        requestInterruption: async () => undefined,
+        persistState: async () => undefined,
+        persistCheckpoints: async () => {
+          throw new Error('checkpoint store unavailable');
+        },
+        persistGit: async () => undefined,
+        persistArtifacts: async () => undefined,
+        verifyPersistence: async () => true,
+        terminateAgents: async () => undefined,
+        stopVm: async () => {
+          vm.stops.push('should-not-happen');
+        },
+      }),
+    });
+
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+
+    const report = await supervisor.manualStop(APP);
+    expect(report.ok).toBe(false);
+    expect(report.failedAt).toBe('persist-checkpoints');
+    expect(vm.stops).toEqual([]);
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+
+  it('uses the shutdown sequence and then marks the worker stopped', async () => {
+    const order: string[] = [];
+    const { supervisor, clock } = harness({
+      shutdownFor: async () => ({
+        stopAccepting: async () => {
+          order.push('stop-accepting');
+        },
+        activeExecution: async () => null,
+        waitForCompletion: async () => 'completed',
+        requestInterruption: async () => undefined,
+        persistState: async () => {
+          order.push('persist-state');
+        },
+        persistCheckpoints: async () => {
+          order.push('persist-checkpoints');
+        },
+        persistGit: async () => undefined,
+        persistArtifacts: async () => undefined,
+        verifyPersistence: async () => true,
+        terminateAgents: async () => {
+          order.push('terminate-agents');
+        },
+        stopVm: async () => {
+          order.push('stop-vm');
+        },
+      }),
+    });
+
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+    clock.advance(1_000);
+
+    const report = await supervisor.manualStop(APP);
+    expect(report.ok).toBe(true);
+    expect(order).toEqual(['stop-accepting', 'persist-state', 'persist-checkpoints', 'terminate-agents', 'stop-vm']);
+    expect((await supervisor.get(APP))?.state).toBe('stopped');
+    expect((await supervisor.get(APP))?.lastStoppedAt).not.toBeNull();
+  });
+});
