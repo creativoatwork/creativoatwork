@@ -10,6 +10,7 @@
 import type { ProjectId, TaskId } from '../ids.ts';
 import type { Clock } from '../ports.ts';
 import { DomainError } from '../domain/task.ts';
+import type { NetworkController } from './network.ts';
 import {
   applyLifecycleEvent,
   evaluateLifecycle,
@@ -72,7 +73,8 @@ export type EnsureReason =
   | 'not-provisioned'
   | 'fleet-limit'
   | 'start-failed'
-  | 'start-backoff';
+  | 'start-backoff'
+  | 'network-not-ready';
 
 export type EnsureRunningResult =
   | { readonly ready: true; readonly startedNow: boolean }
@@ -89,6 +91,12 @@ export interface WorkerSupervisorOptions {
   readonly controller: VmController;
   readonly clock: Clock;
   readonly fleet?: FleetSpendSource;
+  /**
+   * Owns the billable networking resources. When present, a worker is only reported ready after the
+   * egress path exists, and a stop tears it down. When absent, the supervisor behaves as before —
+   * which is what keeps the local tests and the pre-cloud deployment usable.
+   */
+  readonly network?: NetworkController;
   /** Built per stop, because the shutdown steps are application-specific. */
   readonly shutdownFor?: (applicationId: ProjectId) => Promise<ShutdownSteps>;
   readonly graceMs?: number;
@@ -232,6 +240,27 @@ export class WorkerSupervisor {
     }
 
     const running = applyLifecycleEvent(starting, { type: 'started', at: this.options.clock.now() });
+
+    /**
+     * A running VM without an egress path is not ready for work. Reporting it as ready would send a
+     * job into a sandbox where every network-dependent gate fails, and the failure would look like a
+     * defect in the application rather than in the platform.
+     */
+    if (this.options.network) {
+      let readiness;
+      try {
+        readiness = await this.options.network.prepare(applicationId);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await this.stopAfterFailedPreparation(running, detail);
+        return { ready: false, reason: 'network-not-ready', detail };
+      }
+      if (!readiness.ready) {
+        await this.stopAfterFailedPreparation(running, readiness.detail);
+        return { ready: false, reason: 'network-not-ready', detail: readiness.detail };
+      }
+    }
+
     await this.options.store.save(running);
     return { ready: true, startedNow: true };
   }
@@ -363,6 +392,16 @@ export class WorkerSupervisor {
         await this.fail(applicationId, report.detail ?? `Shutdown failed at ${report.failedAt ?? 'unknown'}`);
         return report;
       }
+      if (!(await this.teardownNetwork(applicationId))) {
+        return {
+          ...report,
+          ok: false,
+          failedAt: 'network-teardown',
+          detail:
+            'The VM stopped but its outbound networking could not be removed; it may still be ' +
+            'billing. The worker is marked failed so this is not mistaken for a clean stop.',
+        };
+      }
       await this.markStopped(applicationId);
       return report;
     }
@@ -382,6 +421,18 @@ export class WorkerSupervisor {
       };
     }
 
+    if (!(await this.teardownNetwork(applicationId))) {
+      return {
+        ok: false,
+        completed: ['stop-vm'],
+        failedAt: 'network-teardown',
+        detail:
+          'The VM stopped but its outbound networking could not be removed; it may still be billing.',
+        vmStopRequested: true,
+        hadActiveExecution: worker.activeExecution !== null,
+      };
+    }
+
     await this.markStopped(applicationId);
     return {
       ok: true,
@@ -391,6 +442,35 @@ export class WorkerSupervisor {
       vmStopRequested: true,
       hadActiveExecution: worker.activeExecution !== null,
     };
+  }
+
+  /**
+   * Removes the billable egress path. Returns false when it could not be removed, so the caller
+   * reports a failed shutdown rather than a clean one — an orphaned NAT gateway bills silently.
+   */
+  private async teardownNetwork(applicationId: ProjectId): Promise<boolean> {
+    if (!this.options.network) return true;
+    try {
+      await this.options.network.teardown(applicationId);
+      return true;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await this.fail(applicationId, `Network teardown failed: ${detail}`);
+      return false;
+    }
+  }
+
+  /** Stops a VM whose egress path could not be prepared, because it cannot do useful work. */
+  private async stopAfterFailedPreparation(
+    worker: WorkerLifecycle,
+    detail: string,
+  ): Promise<void> {
+    try {
+      await this.options.controller.stop(worker.applicationId);
+    } catch {
+      // The failure to stop is reported by the lifecycle state; the original problem is the detail.
+    }
+    await this.fail(worker.applicationId, `Outbound networking not ready: ${detail}`);
   }
 
   private async markStopped(applicationId: ProjectId): Promise<void> {

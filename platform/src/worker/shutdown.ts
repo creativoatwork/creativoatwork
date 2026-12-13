@@ -49,7 +49,9 @@ export type ShutdownFailure =
   | 'persist-artifacts'
   | 'verification'
   | 'terminate-agents'
-  | 'stop-vm';
+  | 'stop-vm'
+  /** The VM stopped but the billable egress path could not be removed. */
+  | 'network-teardown';
 
 export interface ShutdownReport {
   readonly ok: boolean;

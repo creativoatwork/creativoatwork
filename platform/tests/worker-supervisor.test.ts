@@ -346,6 +346,112 @@ describe('idle and maximum runtime', () => {
   });
 });
 
+describe('outbound networking lifecycle', () => {
+  class FakeNetwork {
+    readonly prepared: string[] = [];
+    readonly tornDown: string[] = [];
+    ready = true;
+    detail = 'NAT created';
+    failPrepare: Error | null = null;
+    failTeardown: Error | null = null;
+
+    async prepare(applicationId: string) {
+      if (this.failPrepare) throw this.failPrepare;
+      this.prepared.push(applicationId);
+      return { ready: this.ready, detail: this.detail, egressAddress: '34.0.0.1' };
+    }
+
+    async teardown(applicationId: string) {
+      if (this.failTeardown) throw this.failTeardown;
+      this.tornDown.push(applicationId);
+    }
+  }
+
+  function withNetwork(): { supervisor: WorkerSupervisor; vm: FakeVm; network: FakeNetwork } {
+    const clock = new ManualClock();
+    const store = new InMemoryLifecycleStore();
+    const vm = new FakeVm();
+    const network = new FakeNetwork();
+    const supervisor = new WorkerSupervisor({
+      store,
+      controller: vm,
+      clock,
+      network,
+    });
+    return { supervisor, vm, network };
+  }
+
+  it('prepares the egress path before reporting the worker ready', async () => {
+    const { supervisor, network } = withNetwork();
+    await supervisor.provision(APP);
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result).toEqual({ ready: true, startedNow: true });
+    expect(network.prepared).toEqual(['alpha']);
+  });
+
+  it('refuses readiness and stops the VM when the egress path is not ready', async () => {
+    const { supervisor, vm, network } = withNetwork();
+    await supervisor.provision(APP);
+    network.ready = false;
+    network.detail = 'NAT gateway did not become active';
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) {
+      expect(result.reason).toBe('network-not-ready');
+      expect(result.detail).toContain('did not become active');
+    }
+    // A VM that cannot reach the network cannot do useful work, so it is not left running.
+    expect(vm.stops).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+
+  it('treats a thrown preparation error the same way', async () => {
+    const { supervisor, vm, network } = withNetwork();
+    await supervisor.provision(APP);
+    network.failPrepare = new Error('routers.nats.create: quota exceeded');
+
+    const result = await supervisor.ensureRunning(APP, 'manual');
+    expect(result.ready).toBe(false);
+    expect(vm.stops).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+    expect((await supervisor.get(APP))?.failure).toContain('quota exceeded');
+  });
+
+  it('tears the egress path down after a clean stop', async () => {
+    const { supervisor, network } = withNetwork();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+
+    const report = await supervisor.manualStop(APP);
+    expect(report.ok).toBe(true);
+    expect(network.tornDown).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('stopped');
+  });
+
+  it('reports a failed shutdown when the egress path cannot be removed', async () => {
+    const { supervisor, vm, network } = withNetwork();
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'automatic');
+    network.failTeardown = new Error('nats.delete: resource in use');
+
+    const report = await supervisor.manualStop(APP);
+    expect(report.ok).toBe(false);
+    if (!report.ok) expect(report.failedAt).toBe('network-teardown');
+    // The VM did stop, and the worker is failed rather than stopped: billing may still be running.
+    expect(vm.stops).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+
+  it('does not touch networking when no controller is configured', async () => {
+    const { supervisor } = harness();
+    await supervisor.provision(APP);
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(true);
+  });
+});
+
 describe('safe shutdown integration', () => {
   it('does not power the VM off when the checkpoint step fails', async () => {
     const { supervisor, vm } = harness({

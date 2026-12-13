@@ -112,6 +112,7 @@ work if it cannot.
 | Attempt | Expected |
 |---|---|
 | `sudo -u dam-agent cat /etc/shadow` | `Permission denied` |
+| **Inside the sandbox** (once gVisor lands): `cat /etc/shadow` | file does not exist — it is absent from the mount table, not merely unreadable |
 | `sudo -u dam-agent ls /root` | `Permission denied` |
 | `sudo -u dam-agent ls /opt/dam` | `Permission denied` |
 | `sudo -u dam-agent touch /etc/dam/probe` | `Permission denied` |
@@ -120,10 +121,15 @@ work if it cannot.
 
 **Positive control:** `sudo -u dam-agent touch /srv/dam/<app>/workspaces/<own-task>/probe` succeeds.
 
-**Honest limit.** This is **Unix permissions, not a sandbox**. It assumes the agent stays inside its
-workspace; it does not stop a determined process that finds a world-readable file. The compensating
-controls are that nothing sensitive is world-readable on the image, and the metadata token — the thing
-worth stealing — is blocked in §3.
+**Honest limit, and the decision that follows from it.** Unix permissions are **not a sandbox**: they
+assume the agent stays inside its workspace, and they do not stop a determined process that finds a
+world-readable file or a kernel escape. `docs/adr-002-agent-sandbox.md` recommends gVisor (`runsc`) as
+the boundary that actually delivers the guarantees in this section, with `<uid>` separation kept as
+defence in depth.
+
+Until G1–G8 in that ADR are verified, **the checks below prove permissions, not isolation.** The
+distinction goes in the evidence: "denied by Unix permissions" and "denied by a sandbox boundary" are
+different results.
 
 ## 6. Process isolation and resource limits
 

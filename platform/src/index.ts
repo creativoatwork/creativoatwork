@@ -381,6 +381,13 @@ export {
 } from './worker/lifecycle.ts';
 
 export {
+  NetworkNotReadyError,
+  READY,
+  type NetworkController,
+  type NetworkReadiness,
+} from './worker/network.ts';
+
+export {
   DEFAULT_GRACE_MS,
   safeShutdown,
   type ShutdownFailure,

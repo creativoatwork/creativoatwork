@@ -6,6 +6,50 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — Network readiness is enforced in code; Unix permissions are not a sandbox
+
+**Decision.** Two things before any cloud spend. First, the supervisor refuses to report a worker ready
+until its outbound path exists, and a shutdown that cannot remove that path is reported as failed rather
+than clean. Second, Unix permissions are downgraded from "agent isolation" to "defence in depth", and
+gVisor (`runsc`) is recommended as the actual sandbox boundary. Experiment 001 is specified but not
+started.
+
+**Why the network gate is code, not process.** "A VM cannot execute agent work before secure outbound
+networking is ready" is an ordering property, and ordering properties fail silently when they live in a
+runbook. `NetworkController` now sits between the VM start and readiness: if `prepare` fails or reports
+not ready, the VM is stopped and the worker goes to `failed`, because a VM that cannot reach the
+registry would fail every network-dependent gate and the failure would look like a defect in the
+application. Symmetrically, a stop whose NAT teardown fails is reported with `network-teardown` and the
+worker is marked failed, because an orphaned gateway bills silently.
+
+**Why Unix permissions had to be demoted.** ADR-001 separated the supervisor and the agent by uid and
+blocked the metadata server with an `iptables` owner match. That stops accidents. It does not stop
+hostile code: the kernel is shared, `/proc` is shared, and anything world-readable is readable. The
+review was right that this is insufficient for untrusted execution.
+
+**gVisor, and why not Firecracker.** Firecracker and Kata both give a separate kernel, which is
+stronger, but both need hardware virtualisation inside the VM and Compute Engine permits nested
+virtualisation only on particular machine families and images — a larger, special-cased VM plus KVM
+tooling. For a single-tenant worker whose only untrusted workload is an agent process, gVisor's
+user-space kernel is the right trade. The costs are honest: 10–20% CPU on syscall-heavy work, and
+Chromium must run with `--no-sandbox`, which removes one layer and leaves the sandbox as the boundary.
+
+**The subtlety worth recording.** A process inside a container reaches `169.254.169.254` through
+`FORWARD`, not `OUTPUT`, so the existing owner-match rule would not cover it. The containerized agent
+would fetch its own worker's identity token and every other control would still appear to pass.
+`FORWARD`/`DOCKER-USER` rules are required, and the mutation test must remove *those* rules to prove
+which one is doing the work.
+
+**Experiment 001 is scoped to one project and one VM**, and deliberately does not measure the control
+plane or model spend. Hard cap $5, expected ≈ $0.09, with a cleanup verifier rather than a checklist
+item, because the expensive mistakes (a NAT left behind, a data disk that does not auto-delete) are
+exactly the ones a person forgets.
+
+**Verification.** `npm run verify` → 24 files, 817 tests, including six new supervisor tests for the
+network lifecycle. Nothing provisioned; G1–G8 and S1–S20 remain unverified against real infrastructure.
+
+---
+
 ## 2026-12-13 — Post-ADR review: cost model corrected, start retries bounded
 
 **Decision.** ADR-001 stands — one VM per application, stopped by default. Three things change: two

@@ -49,7 +49,7 @@ platform/
   src/adapters/          logs, runtime, git, secrets, artifacts, integrations, file stores
   scripts/scan-secrets.mjs
                          the self-tested secret scan CI runs
-  tests/                 789 local tests (unit, integration, isolation, identity, dispatch)
+  tests/                 817 local tests (unit, integration, isolation, identity, dispatch)
   tests/integration/emulator/
                          12 tests against the Firestore emulator, run separately
 ```
@@ -68,10 +68,11 @@ nothing has been deployed; `docs/m3a-provisioning.md` is the specification an op
 | Containment: a cross-application job quarantines the offender and raises an alert | Real GitHub App installation tokens |
 | Agent routers and a real subprocess executor with timeouts and a wire contract | Real model CLIs wired to `opencode`, `codex`, `claude` |
 | Budgets: four scopes, integer micro-USD, configurable pricing, no invented prices | A dashboard at `/devagentmanager` |
-| Checkpoints, integration adapters, worker lifecycle, 789 tests | CI has never actually run on GitHub |
+| Checkpoints, integration adapters, worker lifecycle, 817 tests | CI has never actually run on GitHub |
 | Google identity-token verification for workers, tested against a real RSA key | Nothing is wired to it: no GCE worker exists |
 | A provisioning specification an operator can follow (27 checklist items) | Any provisioned resource |
 | Worker VM lifecycle: stopped by default, manual stop wins, safe shutdown, fleet limits | A real VM. The lifecycle is tested against a fake controller. |
+| Network readiness gate: no agent work without an egress path; teardown failure fails the shutdown | A real NAT gateway — `docs/experiment-001-plan.md` |
 
 **The architecture is decided.** One managed application owns one Firebase project, DAM has its own,
 and the operator provisions both; the platform verifies rather than creates. The registry refuses a
@@ -84,7 +85,7 @@ status.
 ```bash
 cd platform
 npm install
-npm run verify        # typecheck + 789 tests: unit, integration, isolation, identity, dispatch, lifecycle
+npm run verify        # typecheck + 817 tests: unit, integration, isolation, identity, dispatch, lifecycle
 npm run test:emulator # 12 tests against the Firestore emulator (needs a JDK)
 npm run scan:secrets  # scans every tracked file under platform/
 npm run security      # secret scan + runtime dependency audit

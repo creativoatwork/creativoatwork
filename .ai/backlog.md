@@ -16,6 +16,12 @@ M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned
 - **Cloud NAT's cost for a stopped VM is undocumented.** Rather than guess, the gateway becomes part of
   the VM lifecycle (created on start, deleted on stop). That must be proven reliable in M3-B2; the
   fallback is ≈ $4.5/month per idle application.
+- **Unix permissions are not an agent sandbox.** ADR-002 recommends gVisor (`runsc`) and lists eight
+  acceptance items (G1–G8); none is done. Until they are, the filesystem checks in
+  `platform/docs/m3b-security-acceptance.md` prove permissions, not isolation.
+- **NAT from inside a container needs a `FORWARD` rule.** The host's `-m owner` rule matches `OUTPUT`
+  only, so a containerized agent would reach the metadata server unless `FORWARD`/`DOCKER-USER` is also
+  blocked. Recorded in ADR-002 §5 because it is a rule that looks right and guards nothing.
 - **The metadata block has a mutation test that has not been run.** `docs/m3b-security-acceptance.md`
   S5 requires removing the iptables rule and confirming the agent can then reach the token endpoint. A
   rule that has never been removed is a rule nobody has proven is doing the work.

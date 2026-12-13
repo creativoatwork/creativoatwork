@@ -269,19 +269,39 @@ describe('command executor', () => {
     );
 
     const failure = await executor
-      .invoke(invocation({ timeoutMs: 300 }), new AbortController().signal)
+      .invoke(invocation({ timeoutMs: 800 }), new AbortController().signal)
       .catch((error: unknown) => error);
     expect((failure as AgentFailure).code).toBe('provider-timeout');
 
-    // Give the SIGKILL a moment to land, then prove the grandchild is not running.
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
-    const { readFileSync } = await import('node:fs');
+    const { readFileSync, existsSync } = await import('node:fs');
+
+    // The pid file is written by the child after Node starts, which can take longer than the timeout
+    // on a loaded machine. Poll for it rather than assuming a fixed delay.
+    const fileDeadline = Date.now() + 5_000;
+    while (!existsSync(pidFile) && Date.now() < fileDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(existsSync(pidFile)).toBe(true);
+
     const grandchild = Number(readFileSync(pidFile, 'utf8').trim());
+
+    /**
+     * Poll instead of sleeping a fixed interval.
+     *
+     * The executor sends SIGTERM at the timeout and SIGKILL a second later, so a fixed sleep either
+     * races the backstop or waits far longer than necessary. Polling makes the test measure the
+     * property — the grandchild dies — rather than the timing of an implementation detail.
+     */
+    const deathDeadline = Date.now() + 10_000;
     let alive = true;
-    try {
-      process.kill(grandchild, 0);
-    } catch {
-      alive = false;
+    while (Date.now() < deathDeadline) {
+      try {
+        process.kill(grandchild, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(alive).toBe(false);
   });
