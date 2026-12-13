@@ -78,13 +78,16 @@ export {
   ACTIONS,
   RESOURCE_KINDS,
   authorize,
+  authorizeEgress,
   capabilitiesFor,
   isAllowed,
+  isHostAllowed,
   type AccessDecision,
   type AccessRequest,
   type Action,
   type Approval,
   type DenyReason,
+  type EgressRequest,
   type Principal,
   type ResourceKind,
   type ResourceRef,
@@ -128,11 +131,18 @@ export {
   type TaskInit,
 } from './orchestrator/events.ts';
 
-export { applyEvent, replayTasks, taskFromInit } from './orchestrator/replay.ts';
+export {
+  applyEvent,
+  eventsForProject,
+  projectEventInto,
+  replayProject,
+  replayTasks,
+  taskFromInit,
+} from './orchestrator/replay.ts';
 
 export {
   Orchestrator,
-  WorkspaceScopeError,
+  SandboxViolationError,
   type CreateTaskInput,
   type EngineOptions,
   type Identities,
@@ -140,17 +150,22 @@ export {
   type TickOutcome,
 } from './orchestrator/engine.ts';
 
+export { isPathInside, checkSandbox, type SandboxCheck, type SandboxViolation } from './orchestrator/workspace-guard.ts';
+export { RetryExhaustedError, isTransient, withRetry, type RetryOptions } from './orchestrator/retry.ts';
+
 export type {
   AgentPrompt,
   AgentRequest,
   AgentResponse,
   AgentRunner,
   AgentVerdict,
+  ArtifactStore,
   Clock,
   EventLog,
   GateExecution,
   GitHubClient,
   IdGenerator,
+  RepositoryCredential,
   RepositoryHandle,
   RuntimeProvider,
   SecretBroker,

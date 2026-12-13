@@ -4,26 +4,29 @@ Known gaps and candidate work, roughly by priority. Not a task tracker for in-fl
 
 ## platform/ — DEV AGENT MANAGER
 
-Phase 1 is a tested orchestration core only; `platform/ROADMAP.md` is the plan. What is open here:
+M1 is complete: the ports are proven against the emulator and against real local processes.
+`platform/ROADMAP.md` is the plan. What is open:
 
-- **Nothing is provisioned and nothing runs.** No Cloud Run service, no worker VM, no GitHub App, no
-  `dam` Firestore database, no `/devagentmanager` entry. The 551 tests exercise the engine against
-  test doubles, which is not the same as a working system.
-- **One GCP project with production Hosting.** Chosen on instruction; four mitigations are requirements
-  (`platform/ARCHITECTURE.md` §2). The residual risk is that `roles/datastore.user` is project-wide, so
-  the control-plane account can technically read the site's `(default)` database. A second GCP project
-  removes it and is the documented revisit trigger.
+- **The GCP project topology is an open decision.** A shared project with a separate Firestore database
+  is not an IAM boundary (`platform/docs/security-architecture-review-2026-12-13.md` recommends a
+  dedicated project). This blocks M3: moving a running platform between projects is an incident, not a
+  refactor. Decide before provisioning anything.
+- **Nothing is provisioned and nothing runs in the cloud.** No Cloud Run service, no worker VM, no
+  GitHub App, no database, no `/devagentmanager` entry. 599 local tests plus 12 emulator tests exercise
+  adapters, which is not the same as a deployed system.
 - **Two architectural choices are defaults, not confirmed answers.** One Compute Engine VM per project,
   and a GitHub App with per-repository installation tokens. Both were offered as questions and the
   question was dismissed. Neither is expensive to change before M3.
-- **The engine's developer-role capability guard is unreachable.** It is always permitted, because a
-  developer legitimately writes its own workspace, so its deny path cannot be exercised. The matrix it
-  duplicates is tested exhaustively — but an untested branch is not a control, and this one should be
-  either exercised or deleted rather than left as decoration.
-- **Nothing caps model spend.** `maxAttempts` bounds the loop shape, not the tokens. A per-project daily
+- **No control-plane HTTP handler and no `dam` CLI.** M1 stopped at the ports; both are the first items
+  in M2.
+- **Model spend is uncapped.** `maxAttempts` bounds the loop shape, not the tokens. A per-project daily
   budget is M6 and must exist before unattended operation.
-- **The platform has its own test runner and no CI.** `cd platform && npm run verify` is manual, exactly
-  like the root build. Nothing runs it on push.
+- **Nothing runs in CI.** `npm run verify` and `npm run test:emulator` are commands an operator runs.
+  The isolation suite in particular should be a merge gate, because it is the thing that would catch a
+  quietly weakened boundary.
+- **The emulator suite needs a JDK.** Stated in the README, not automated. A contributor without Java
+  gets a confusing failure rather than a skipped suite — which is the deliberate choice, since a
+  silently skipped isolation suite is worse than a failing one.
 
 ## Security / correctness
 

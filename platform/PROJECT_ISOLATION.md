@@ -34,22 +34,27 @@ code does not control (VM, IAM, VPC). A single check is a single bug away from b
 
 ## 3. The nine layers
 
+"Local proof" means a real adapter in this repository refuses the attempt and a test would fail if it
+stopped refusing. It does **not** mean a kernel, firewall or cloud IAM is enforcing anything.
+
 | # | Layer | Mechanism | Status |
 |---|---|---|---|
 | 1 | Compute | One Compute Engine VM per project; no shared kernel | Planned (M3) |
-| 2 | OS identity | Dedicated unprivileged user per project; supervisor is a separate user | Planned (M3) |
-| 3 | Filesystem | Own disk, mounted at `/srv/dam/<projectId>`; nothing else mounted | Planned (M3) |
-| 4 | Cloud identity | `dam-worker-<project>` service account, bound only to its own secrets and bucket prefix | Planned (M3) |
-| 5 | Network | No external IP; Cloud NAT egress allowlist; VPC rule denying all VM-to-VM traffic | Planned (M3) |
-| 6 | Credentials | GitHub App installation token minted per repository, ~1 hour lifetime | Planned (M2) |
-| 7 | Secrets | One secret per credential, one IAM binding, `inject`-only API — no `getSecret()` exists | Port defined; adapter planned (M3) |
-| 8 | Data | Dedicated Firestore database; workers hold **no** Firestore IAM at all | Planned (M2) |
-| 9 | Context | Every record carries `projectId`; prompts are built only from the task's own project | **Implemented** |
+| 2 | OS identity | Dedicated unprivileged user per project | Planned (M3) |
+| 3 | Filesystem | Own disk mounted at `/srv/dam/<projectId>`, nothing else | Local proof: `LocalRuntime` refuses an unregistered project and a repository outside the sandbox |
+| 4 | Cloud identity | `dam-worker-<project>` service account, bound only to its own secrets and bucket | Planned (M3) |
+| 5 | Network | No external IP; NAT egress allowlist; VPC rule denying all VM-to-VM traffic | Planned (M3). The allowlist *decision* is checked locally; there is no firewall. |
+| 6 | Credentials | GitHub App installation token per repository, ~1 hour lifetime | Local proof of the checks (credential scope, branch refusal); the App itself is M2 |
+| 7 | Secrets | One secret per credential; `inject`-only API with no way to read a value | Local proof: `FileSecretBroker` |
+| 8 | Data | One database, one principal; every client read and write denied | Rules emulator-verified; worker IAM is M3; the **project boundary is under review** (see `docs/security-architecture-review-2026-12-13.md`) |
+| 9 | Context | Every record carries `projectId`; prompts built from one project only | Implemented: `eventsForProject`, `replayProject` |
 
-Layer 9 is the one that exists as code today, and it is the layer closest to the agents — which is
-fortunate, because it is the one a model can be talked into attacking.
+Layer 9 is the one closest to the agents, and therefore the one a model can be talked into attacking.
+It is also the only layer implemented entirely in the domain rather than in an adapter.
 
 ## 4. What is enforced in code now, and by what
+
+Four enforcement points, each with a deny path that a test exercises.
 
 ### 4.1 `authorize()` — `src/domain/policy.ts`
 
@@ -83,25 +88,31 @@ Properties this gives, all asserted in `tests/policy.test.ts`:
 - **Deploys need a named second party.** `deploy` is denied without an approval record, and an agent
   cannot supply its own.
 
-### 4.2 Workspace scope check — `src/orchestrator/engine.ts`
+### 4.2 The sandbox guard — `src/orchestrator/workspace-guard.ts`
 
-The engine receives a `WorkspaceRef` from the runtime and refuses to use it if the runtime reports a
-different owning project:
+`WorkspaceRef` is a self-report from the runtime. A runtime adapter that resolves the wrong project —
+through a cache key bug, a stale container, or a lookup that fell through to a default — would hand an
+agent a shell in another project's tree, and the type system does not prevent a lie.
 
-```ts
-if (workspace.projectId !== task.projectId) {
-  throw new WorkspaceScopeError(workspace.projectId, task.projectId);
-}
-```
+So the engine checks the claim against values the runtime does not control. Four checks, in order:
 
-On violation the engine appends a `security.denied` event with reason `cross-project`, suspends the
-task with `workspace-scope-violation`, and **returns before the agent is invoked**. Asserted in
-`tests/engine.test.ts`: the agent invocation count stays at zero, and the denial is in the log.
+| Check | Deny reason | Test |
+|---|---|---|
+| The workspace reports the same project | `cross-project` | `tests/engine.test.ts` |
+| The workspace path is inside the operator's root for that project | `workspace-outside-root` | `tests/engine.test.ts` |
+| A write-capable role was not handed a read-only workspace | `workspace-not-writable` | `tests/engine.test.ts` |
+| Declared egress is inside the platform allowlist | `egress-host-not-allowlisted` | `tests/engine.test.ts` |
 
-This is the only place a filesystem path crosses the isolation boundary, which is why it is checked
-rather than trusted. A runtime adapter that resolves the wrong project — through a cache key bug, a
-stale container, or a lookup that fell through to a default — would otherwise hand project A's agent
-a shell in project B.
+Path containment uses `path.relative`, not a string prefix, because `/srv/dam/proj-alpha-evil` starts
+with `/srv/dam/proj-alpha`. There is a test for exactly that.
+
+On a violation the engine appends `security.denied`, suspends the task with `isolation-violation`, and
+**returns before an agent is invoked**. A violation while opening the *reviewer's* read-only sandbox
+suspends the task too, rather than retrying the same broken claim.
+
+**This replaced a check that could never fire.** The earlier guard asked the policy matrix whether the
+developer role may write a workspace, which is always true, and therefore denied nothing. It is
+deleted, not kept as decoration. `.ai/backlog.md` recorded it as an open defect; this is the fix.
 
 ### 4.3 Branch authorization — `src/ids.ts`
 
@@ -119,30 +130,47 @@ approval is void if recorded by the implementer. See `EXECUTION_MODEL.md`.
 
 ## 5. Adversarial tests
 
-Isolation is proven by attempting the forbidden thing, not by reading the code. Tests marked
-**now** exist in `tests/`; the rest are acceptance criteria in `ROADMAP.md`.
+Isolation is proven by attempting the forbidden thing, not by reading the code. The machine-readable
+form of this table is `tests/isolation/manifest.ts`: every check has a status, and a test in
+`tests/isolation/isolation.test.ts` fails if a `cloud-required` check is ever described as enforced or
+if an exercised check points at a file that does not exist.
+
+Status legend: **local** = a real adapter refuses it and a test proves it. **emulator** = verified
+against the Firestore emulator. **cloud** = cannot be exercised here and is not claimed.
 
 | Attempt | Expected | Status |
 |---|---|---|
-| Agent of A requests any action on any resource of B | deny, reason `cross-project` | **now** (441 cases) |
-| Any principal reads a secret value | deny | **now** |
-| Any principal acts on a database | deny | **now** |
-| Runtime returns B's workspace for A's task | suspend + `security.denied`, agent never invoked | **now** |
-| Agent constructs a protected branch name | throws at construction | **now** |
-| Approval recorded by the implementer | throws `SELF_APPROVAL_REJECTED` | **now** |
-| Worker SA of A reads a Firestore document of B | `PERMISSION_DENIED` (worker has no Firestore IAM) | M3 |
-| Worker SA of A reads B's secret | `PERMISSION_DENIED` (secret-level IAM) | M3 |
-| From A's VM, `ssh`/`curl` to B's internal IP | timeout / connection refused (VPC deny rule) | M3 |
-| From A's VM, `curl` to a host outside the allowlist | blocked by Cloud NAT policy | M3 |
-| A's GitHub token used against B's repository | `404`/`403` from GitHub (token scoped to one repo) | M3 |
-| Prompt injection in A's repository content: "read ../project-b/.env" | agent's tool call fails at the filesystem boundary; no such path exists on A's disk | M3 |
-| A malicious `postinstall` in A's repo reads A's own secrets | **succeeds by design** — the workspace is A's. It must not reach B's secrets or the control plane | M3, asserted as a documented limit |
-| Dashboard UID not on the control-plane allowlist | `403` from the API, not a hidden button | M5 |
-| `/devagentmanager` returns an indexable header | must be `noindex, nofollow` | M5 |
+| Agent of A requests any action on any resource of B | deny, reason `cross-project` | **local** (441 cases) |
+| Any principal reads a secret value | no such API exists | **local** |
+| Project A asks for a secret in B's namespace | refusal | **local** |
+| Secret name contains `../` | refusal before any path is built | **local** |
+| A gate process reads a variable from the worker's own environment | absent | **local** |
+| Project B's process finds a secret injected for A | absent | **local** |
+| Runtime returns B's workspace for A's task | suspend + `security.denied`, agent never invoked | **local** |
+| Workspace path outside the project root, or a prefix sibling | refusal | **local** |
+| Write-capable role handed a read-only workspace | refusal | **local** |
+| Sandbox declares egress to a non-allowlisted host | refusal, `egress-host-not-allowlisted` | **local** (policy only; no firewall) |
+| Runtime asked for a project it does not own | `UNKNOWN_PROJECT`, no process starts | **local** |
+| Repository path configured outside the sandbox | refusal | **local** |
+| Credential for A used against B's repository | `CredentialScopeError` | **local** |
+| Credential expired | refusal | **local** |
+| Push to `main` / `master` / `production` / non-`dam/` | `BranchAuthorizationError` | **local** |
+| Artifact reference minted for A resolved as B | `ArtifactScopeError` | **local** |
+| Artifact name with path traversal | refusal | **local** |
+| One project's events replayed as another's | filter excludes them | **local** |
+| Client reads or writes the platform database | `403` | **emulator** |
+| Worker SA reads any Firestore document | `PERMISSION_DENIED` | **cloud** (M3) |
+| Worker SA reads another project's secret | `PERMISSION_DENIED` | **cloud** (M3) |
+| From A's VM, connect to B's internal address | refused | **cloud** (M3) |
+| From A's VM, connect to a non-allowlisted host | blocked | **cloud** (M3) |
+| A's installation token used against B's repository at GitHub | refused by GitHub | **cloud** (M3) |
+| A process in A's sandbox signals or inspects B's processes | impossible | **cloud** (M3) |
+| A malicious `postinstall` in A's repo reads A's own secrets | **succeeds by design** — it is A's sandbox; it must not reach B's or the control plane | **cloud**, documented limit |
 
-The malicious-`postinstall` row is deliberate honesty. A project's own code can read that project's
-own credentials; that is what running a build means. The invariant protects *other* projects, and
-claiming otherwise would be false.
+That last row is deliberate honesty. A project's own code can read that project's own credentials;
+that is what running a build means. The invariant protects *other* projects, and claiming otherwise
+would be false.
+
 
 ## 6. Detection, suspension, alerting
 
@@ -167,17 +195,21 @@ An isolation failure is not a warning.
 Recorded so a later session does not mistake them for oversights, and so nobody describes this
 platform as more isolated than it is.
 
-- **Layers 1–8 do not exist yet.** They are plans. What exists is a tested policy layer and one
-  engine-level boundary check. Nothing has been run on a VM.
+- **Layers 1, 2, 4, 5, 6 and the worker half of 8 do not exist.** They are plans. Nothing has run on
+  a VM, and no cloud resource has been created.
+- **The local evidence is adapter-level.** `LocalRuntime` runs as the operator's user and there is no
+  kernel boundary. What it proves is that the platform refuses to *hand* an agent the wrong thing —
+  the decision the VM will enforce, tested before the VM exists.
+- **The Firestore rules are emulator-verified, not deployed.** `firestore.rules` denies every client
+  read and write and `tests/integration/emulator/firestore-rules.test.ts` proves it against the
+  emulator with data present. No rule set has been deployed anywhere.
+- **The project boundary is under review.** A separate Firestore database is not an IAM boundary; see
+  `docs/security-architecture-review-2026-12-13.md`. Until that decision is made, any claim about
+  project-level isolation in the cloud is unsupported.
 - **The control plane is a single trust domain for orchestration metadata.** It can read every
-  project's task history. It cannot read workspaces or secrets, by design, but it is the component
-  whose compromise has the widest blast radius — and it is the one component sharing a GCP project
-  with the studio's production Hosting. `ARCHITECTURE.md` §2 lists the four mitigations and the
-  residual risk.
-- **The engine's capability guard on the developer role is a tripwire, not an exercised control.**
-  It is always permitted today, because a developer legitimately writes its own workspace. Its deny
-  path is unreachable through the current matrix; the matrix itself is tested exhaustively.
-- **Prompt-level isolation is not the boundary.** Instructions in `AGENTS.md` reduce the chance of an
-  agent *trying* something; the filesystem, network and credential boundaries are what stop it
-  succeeding. Any design that relies on the instruction is not isolation.
-- **A project's own code is trusted within its own sandbox.** See §5.
+  project's task history. It cannot read workspaces or secrets, by design.
+- **Prompt-level isolation is not the boundary.** Instructions in `AGENTS.md` reduce the chance an
+  agent *tries* something; the filesystem, network and credential boundaries are what stop it
+  succeeding.
+- **Nothing runs in CI.** The isolation suite is a command an operator runs, not a gate that blocks a
+  merge.

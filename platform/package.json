@@ -11,11 +11,16 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify": "npm run typecheck && npm run test"
+    "test:emulator": "firebase emulators:exec --only firestore --config firebase.emulator.json --project demo-dam \"vitest run --config vitest.emulator.config.ts\"",
+    "verify": "npm run typecheck && npm run test",
+    "verify:all": "npm run typecheck && npm run test && npm run test:emulator"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.6.3",
     "vitest": "^4.1.10"
+  },
+  "dependencies": {
+    "@google-cloud/firestore": "^9.4.1"
   }
 }

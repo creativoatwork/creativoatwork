@@ -71,19 +71,26 @@ platform/src/adapters/       the local JSONL event log, clock, ids
 platform/tests/              551 tests
 ```
 
-**Status.** A tested orchestration core. No cloud resource exists: no Cloud Run service, no worker VM,
-no GitHub App, no Firestore `dam` database, no dashboard. `platform/ROADMAP.md` tracks what is next;
-`platform/SECURITY.md` §9 states plainly what is not protected.
+**Status.** M1 complete: the orchestration core plus the adapters that prove it locally — a Firestore
+event log verified against the emulator, a runtime that executes real gate processes, real git, real
+files for secrets and artifacts, and an isolation suite. No cloud resource exists: no Cloud Run
+service, no worker VM, no GitHub App, no deployed database, no dashboard. `platform/ROADMAP.md` tracks
+what is next; `platform/PROJECT_ISOLATION.md` §5 and `platform/tests/isolation/manifest.ts` give every
+isolation check a status, and `platform/SECURITY.md` §9 states plainly what is not protected.
 
-**The decision that shapes it.** The platform uses the existing `creativoatwork-54e65` project rather
-than a second GCP project, on explicit instruction. That puts platform IAM in the same project as
-production Hosting, so four mitigations are requirements rather than suggestions: a dedicated Firestore
-database named `dam` (the site keeps `(default)`), no Hosting authority for any platform service
-account, only the control plane holds Firestore access, and one secret per credential. The residual
-risk and the second-project alternative are in `platform/ARCHITECTURE.md` §2 and `.ai/decisions.md`.
+**The decision that shapes it — now reopened.** The platform was placed in the existing
+`creativoatwork-54e65` project on explicit instruction, with a separate Firestore database named `dam`
+as the isolation boundary. **That boundary does not hold**: Firestore IAM is project-scoped and the
+Admin SDK bypasses rules, so a platform identity in the shared project is one broad binding away from
+the studio's Hosting and `/admindash` data. `platform/docs/security-architecture-review-2026-12-13.md`
+compares three topologies and recommends a dedicated GCP project; the decision is with the operator and
+blocks M3. Nothing is provisioned, and no code depends on the answer: the Firestore adapter takes a
+database handle, not a project name.
 
-**Verification.** `cd platform && npm run verify` — typecheck plus 551 tests, including a 441-case
-cross-project denial matrix. The root `npm run build` still prints `prerender: injected N bytes`.
+**Verification.** `cd platform && npm run verify` — typecheck plus 599 tests (unit, local integration,
+isolation), including a 441-case cross-project denial matrix. `npm run test:emulator` adds 12 tests
+against the Firestore emulator and needs a JDK. The root `npm run build` still prints
+`prerender: injected N bytes`.
 
 ## Stack
 

@@ -28,6 +28,11 @@ export interface TaskInit {
 }
 
 interface Envelope {
+  /**
+   * Idempotency key, chosen by the writer. A retried append reuses it, so an ambiguous write — the
+   * store persisted the event but the response was lost — cannot become two events.
+   */
+  readonly id: string;
   readonly seq: number;
   readonly at: string;
   readonly projectId: ProjectId;
@@ -76,8 +81,8 @@ export type DomainEvent =
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
-/** What a writer supplies. `seq` is the store's, so a client cannot choose its own ordering. */
-export type NewEvent = DistributiveOmit<DomainEvent, 'seq'>;
+/** What a writer supplies. `seq` is the store's and `id` is the writer's idempotency key. */
+export type NewEvent = DistributiveOmit<DomainEvent, 'seq' | 'id'>;
 
 export type DomainEventType = DomainEvent['type'];
 

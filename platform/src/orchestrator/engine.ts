@@ -25,12 +25,6 @@ import {
   type GateKind,
   type GateResult,
 } from '../domain/gates.ts';
-import {
-  authorize,
-  type AccessDecision,
-  type Principal,
-  type ResourceKind,
-} from '../domain/policy.ts';
 import { assertIndependentReview, route } from '../domain/router.ts';
 import {
   DomainError,
@@ -56,6 +50,8 @@ import type {
 } from '../ports.ts';
 import type { AdvanceableState, NewEvent } from './events.ts';
 import { projectEventInto, replayTasks } from './replay.ts';
+import { withRetry } from './retry.ts';
+import { checkSandbox, type SandboxViolation } from './workspace-guard.ts';
 
 export interface Identities {
   readonly architect: ActorId;
@@ -78,6 +74,17 @@ export interface EngineOptions {
   readonly leaseTtlMs?: number;
   /** Resolved by the caller from the project's recorded `StackProfile`. */
   readonly stackFor: (projectId: ProjectId) => StackProfile;
+  /**
+   * The operator's absolute root for a project's workspaces. Deliberately not supplied by the
+   * runtime: this is the value the runtime's self-report is checked against.
+   */
+  readonly workspaceRootFor: (projectId: ProjectId) => string;
+  /** Hosts no sandbox may exceed. Empty by default, which denies all declared egress. */
+  readonly egressAllowlist?: readonly string[];
+  /** Attempts per event append, including the first. Appends are idempotent, so retrying is safe. */
+  readonly appendAttempts?: number;
+  /** Injected so tests do not sleep between append retries. */
+  readonly retryDelay?: (ms: number) => Promise<void>;
 }
 
 export interface CreateTaskInput {
@@ -100,29 +107,33 @@ export type TickOutcome =
       readonly detail: string;
     };
 
+type AgentInvocationResult =
+  | { readonly kind: 'ok'; readonly response: AgentResponse }
+  | { readonly kind: 'violation'; readonly error: SandboxViolationError }
+  | { readonly kind: 'error'; readonly detail: string };
+
 export interface RecoveryReport {
   readonly expiredLeases: readonly TaskId[];
   readonly recoveredStates: readonly { readonly taskId: TaskId; readonly state: TaskState }[];
 }
 
 /**
- * Raised when a runtime hands back a workspace that belongs to a different project.
+ * Raised when a runtime's workspace claim fails one of the boundary checks.
  *
- * This is the one place where a path crosses the isolation boundary, so it is checked rather than
- * trusted. A runtime adapter that resolves the wrong project — through a cache key bug, a stale
- * container, or a bad lookup — would otherwise give project A's agent a shell in project B.
+ * This replaced a check that could never fire. The previous guard asked the policy matrix whether
+ * the developer role may write a workspace, which is always true and therefore never denied
+ * anything — a control in name only. The checks behind this error compare the runtime's claim
+ * against values the runtime does not control: the project's configured root, whether the workspace
+ * is writable, and the platform's egress allowlist.
  */
-export class WorkspaceScopeError extends DomainError {
-  constructor(
-    readonly foreignProjectId: ProjectId,
-    readonly expectedProjectId: ProjectId,
-  ) {
-    super(
-      'WORKSPACE_SCOPE_VIOLATION',
-      `Runtime returned a workspace owned by ${String(foreignProjectId)} while acting for ` +
-        `${String(expectedProjectId)}. Execution stopped before the agent was invoked.`,
-    );
-    this.name = 'WorkspaceScopeError';
+export class SandboxViolationError extends DomainError {
+  constructor(readonly violation: SandboxViolation) {
+    super('SANDBOX_VIOLATION', violation.detail);
+    this.name = 'SandboxViolationError';
+  }
+
+  get reason(): SandboxViolation['reason'] {
+    return this.violation.reason;
   }
 }
 
@@ -296,14 +307,6 @@ export class Orchestrator {
   }
 
   private async implement(task: Task, now: string): Promise<TickOutcome> {
-    // Isolation is enforced before a workspace exists, not after the agent has already run.
-    const decision = this.authorizeRole('developer', task, 'workspace', 'write');
-    if (!decision.allowed) {
-      await this.recordDenied(task, 'developer', 'workspace', decision, now);
-      await this.suspendTask(task, 'isolation-violation', decision.detail, now);
-      return this.outcome(task, 'suspended', decision.detail);
-    }
-
     if (task.state === 'ready' && !canAttempt(task)) {
       const detail =
         `Task used ${task.attempt} of ${task.maxAttempts} attempts without satisfying its gates.`;
@@ -333,7 +336,8 @@ export class Orchestrator {
 
     const current = this.require(task.id);
     try {
-      const workspace = await this.prepareScopedWorkspace(current);
+      // The boundary is checked before the agent is invoked, not after it has run.
+      const workspace = await this.openSandbox(current, 'developer', true);
       await this.deps.agents.invoke({
         role: 'developer',
         projectId: current.projectId,
@@ -343,17 +347,9 @@ export class Orchestrator {
         prompt: this.promptFor(current),
       });
     } catch (error) {
-      if (error instanceof WorkspaceScopeError) {
-        await this.append({
-          type: 'security.denied',
-          at: now,
-          projectId: current.projectId,
-          taskId: current.id,
-          principal: `agent:developer:${String(this.deps.identities.developer)}`,
-          resource: `workspace:${String(error.foreignProjectId)}`,
-          reason: 'cross-project',
-        });
-        await this.suspendTask(current, 'workspace-scope-violation', error.message, now);
+      if (error instanceof SandboxViolationError) {
+        await this.recordSandboxDenial(current, 'developer', error, now);
+        await this.suspendTask(current, 'isolation-violation', error.message, now);
         return this.outcome(current, 'suspended', error.message);
       }
       return this.failCycle(
@@ -429,8 +425,14 @@ export class Orchestrator {
     // instead of producing a review that looks real.
     assertIndependentReview(route('developer'), route('reviewer'));
 
-    const response = await this.invokeAgent(task, 'reviewer');
-    if (!isAgentResponse(response)) return this.failCycle(task, [], response.detail, now);
+    const invocation = await this.invokeAgent(task, 'reviewer');
+    if (invocation.kind === 'violation') {
+      await this.recordSandboxDenial(task, 'reviewer', invocation.error, now);
+      await this.suspendTask(task, 'isolation-violation', invocation.error.message, now);
+      return this.outcome(task, 'suspended', invocation.error.message);
+    }
+    if (invocation.kind === 'error') return this.failCycle(task, [], invocation.detail, now);
+    const response = invocation.response;
 
     // An approval with no artifact is a claim. It is recorded, and it is not an approval.
     const approved = response.verdict === 'approved' && response.artifactRef !== null;
@@ -486,8 +488,14 @@ export class Orchestrator {
 
     assertIndependentReview(route('developer'), route('verifier'));
 
-    const response = await this.invokeAgent(task, 'verifier');
-    if (!isAgentResponse(response)) return this.failCycle(task, [], response.detail, now);
+    const invocation = await this.invokeAgent(task, 'verifier');
+    if (invocation.kind === 'violation') {
+      await this.recordSandboxDenial(task, 'verifier', invocation.error, now);
+      await this.suspendTask(task, 'isolation-violation', invocation.error.message, now);
+      return this.outcome(task, 'suspended', invocation.error.message);
+    }
+    if (invocation.kind === 'error') return this.failCycle(task, [], invocation.detail, now);
+    const response = invocation.response;
 
     const approved = response.verdict === 'approved' && response.artifactRef !== null;
     const findings = response.findings.join('; ');
@@ -619,16 +627,40 @@ export class Orchestrator {
     });
   }
 
-  private async prepareScopedWorkspace(task: Task): Promise<WorkspaceRef> {
+  /**
+   * Opens a workspace and checks the runtime's claim against the operator's configuration.
+   *
+   * `requiresWrite` is what makes "a reviewer must not modify the change under review" a boundary:
+   * the read-only roles are handed a workspace the runtime reports as read-only, and if it reports
+   * otherwise the check still holds because the role's requirement is what is being asserted.
+   */
+  private async openSandbox(
+    task: Task,
+    role: AgentRole,
+    requiresWrite: boolean,
+  ): Promise<WorkspaceRef> {
     const workspace = await this.deps.runtime.prepareWorkspace({
       projectId: task.projectId,
       workerId: this.deps.workerId,
       taskId: task.id,
       branch: branchForTask(task.id),
     });
-    if (workspace.projectId !== task.projectId) {
-      throw new WorkspaceScopeError(workspace.projectId, task.projectId);
-    }
+
+    const violation = checkSandbox({
+      projectId: task.projectId,
+      principal: {
+        kind: 'agent',
+        role,
+        actorId: this.deps.identities[role],
+        projectId: task.projectId,
+      },
+      workspace,
+      expectedRoot: this.deps.workspaceRootFor(task.projectId),
+      requiresWrite,
+      egressAllowlist: this.deps.egressAllowlist ?? [],
+    });
+
+    if (violation) throw new SandboxViolationError(violation);
     return workspace;
   }
 
@@ -641,6 +673,7 @@ export class Orchestrator {
       return await this.deps.runtime.runGate({
         projectId: task.projectId,
         workerId: this.deps.workerId,
+        taskId: task.id,
         gate,
         stack,
       });
@@ -676,50 +709,29 @@ export class Orchestrator {
     };
   }
 
-  private authorizeRole(
-    role: AgentRole,
-    task: Task,
-    kind: ResourceKind,
-    action: 'read' | 'write',
-  ): AccessDecision {
-    const principal: Principal = {
-      kind: 'agent',
-      role,
-      actorId: this.deps.identities[role],
-      projectId: task.projectId,
-    };
-    return authorize({
-      principal,
-      resource: { kind, projectId: task.projectId, name: String(task.id) },
-      action,
-    });
-  }
-
-  private async recordDenied(
+  private async recordSandboxDenial(
     task: Task,
     role: AgentRole,
-    kind: ResourceKind,
-    decision: AccessDecision,
+    error: SandboxViolationError,
     now: string,
   ): Promise<void> {
-    if (decision.allowed) return;
     await this.append({
       type: 'security.denied',
       at: now,
       projectId: task.projectId,
       taskId: task.id,
       principal: `agent:${role}:${String(this.deps.identities[role])}`,
-      resource: `${kind}:${String(task.id)}`,
-      reason: decision.reason,
+      resource: `${error.reason === 'cross-project' ? 'workspace' : 'sandbox'}:${String(task.id)}`,
+      reason: error.reason,
     });
   }
 
   private async invokeAgent(
     task: Task,
     role: 'reviewer' | 'verifier',
-  ): Promise<AgentResponse | { readonly detail: string }> {
+  ): Promise<AgentInvocationResult> {
     try {
-      const workspace = await this.prepareScopedWorkspace(task);
+      const workspace = await this.openSandbox(task, role, false);
       const request: AgentRequest = {
         role,
         projectId: task.projectId,
@@ -728,10 +740,13 @@ export class Orchestrator {
         workspace,
         prompt: this.promptFor(task),
       };
-      return await this.deps.agents.invoke(request);
+      return { kind: 'ok', response: await this.deps.agents.invoke(request) };
     } catch (error) {
+      // A boundary violation while opening a read-only sandbox is a security event, not a task
+      // failure. The caller suspends and records it rather than retrying the same broken claim.
+      if (error instanceof SandboxViolationError) return { kind: 'violation', error };
       const detail = `${role}-error: ${error instanceof Error ? error.message : String(error)}`;
-      return { detail };
+      return { kind: 'error', detail };
     }
   }
 
@@ -770,7 +785,13 @@ export class Orchestrator {
   }
 
   private async append(event: NewEvent): Promise<void> {
-    const stored = await this.deps.log.append(event);
+    // One idempotency key for every attempt at this append: the retry either creates the event or
+    // discovers the one a previous attempt already stored.
+    const idempotencyKey = this.deps.ids.next('evt');
+    const stored = await withRetry(() => this.deps.log.append(event, idempotencyKey), {
+      attempts: this.deps.appendAttempts ?? 3,
+      delay: this.deps.retryDelay,
+    });
     projectEventInto(this.tasks, stored);
   }
 
@@ -783,6 +804,3 @@ export class Orchestrator {
   }
 }
 
-function isAgentResponse(value: AgentResponse | { readonly detail: string }): value is AgentResponse {
-  return 'verdict' in value;
-}

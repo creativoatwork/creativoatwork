@@ -87,7 +87,10 @@ export type DenyReason =
   | 'role-lacks-action'
   | 'approval-required'
   | 'self-approval'
-  | 'database-not-agent-reachable';
+  | 'database-not-agent-reachable'
+  | 'egress-host-not-allowlisted'
+  | 'workspace-outside-root'
+  | 'workspace-not-writable';
 
 export type AccessDecision =
   | { readonly allowed: true }
@@ -217,6 +220,58 @@ export function authorize(request: AccessRequest): AccessDecision {
 
 export function isAllowed(request: AccessRequest): boolean {
   return authorize(request).allowed;
+}
+
+/**
+ * Host matching for egress allowlists.
+ *
+ * Exact match only, plus a leading `*.` wildcard that matches subdomains — and deliberately not the
+ * bare domain, because `*.googleapis.com` must not authorise `googleapis.com` itself.
+ */
+export function isHostAllowed(host: string, allowlist: readonly string[]): boolean {
+  const candidate = host.trim().toLowerCase();
+  if (candidate === '') return false;
+  return allowlist.some((entry) => {
+    const pattern = entry.trim().toLowerCase();
+    if (pattern === '') return false;
+    if (pattern.startsWith('*.')) {
+      return candidate.endsWith(pattern.slice(1));
+    }
+    return candidate === pattern;
+  });
+}
+
+export interface EgressRequest {
+  readonly principal: Principal;
+  readonly projectId: ProjectId;
+  readonly hosts: readonly string[];
+  /** The platform's allowlist, not the runtime's claim about itself. */
+  readonly allowlist: readonly string[];
+}
+
+/**
+ * Authorises the hosts a sandbox may reach.
+ *
+ * A runtime declares what it permits; the platform decides what is permitted. This checks the
+ * declaration against the platform's own list, so a runtime cannot widen egress by declaring more
+ * hosts than the operator allows — and an unknown host is a denial, not a warning.
+ */
+export function authorizeEgress(request: EgressRequest): AccessDecision {
+  if (request.projectId !== request.principal.projectId) {
+    return deny(
+      'cross-project',
+      `${principalLabel(request.principal)} requested egress for project ` +
+        `${String(request.projectId)}, which is not its own.`,
+    );
+  }
+  const forbidden = request.hosts.filter((host) => !isHostAllowed(host, request.allowlist));
+  if (forbidden.length > 0) {
+    return deny(
+      'egress-host-not-allowlisted',
+      `Sandbox declared egress to ${forbidden.join(', ')}, which the platform allowlist does not permit.`,
+    );
+  }
+  return allow;
 }
 
 /** Exposed so tests and the dashboard can render the matrix without duplicating it. */

@@ -26,7 +26,12 @@ export interface IdGenerator {
 }
 
 export interface EventLog {
-  append(event: NewEvent): Promise<DomainEvent>;
+  /**
+   * Appends one event. `idempotencyKey` is supplied by the caller and reused across retries, so an
+   * ambiguous write — persisted, but the response lost — returns the stored event instead of
+   * creating a second one. Implementations must be idempotent on that key.
+   */
+  append(event: NewEvent, idempotencyKey: string): Promise<DomainEvent>;
   read(): Promise<readonly DomainEvent[]>;
 }
 
@@ -35,6 +40,17 @@ export interface WorkspaceRef {
   readonly workerId: WorkerId;
   readonly path: string;
   readonly branch: BranchName;
+  /**
+   * Whether this workspace may be written to by the invoker. The engine refuses a role that needs
+   * write access when this is false, which is how "the reviewer must not modify the change under
+   * review" becomes a boundary rather than a convention.
+   */
+  readonly writable: boolean;
+  /**
+   * Hosts the sandbox is permitted to reach. Checked against the platform's own allowlist before
+   * any agent runs: a runtime cannot widen egress by declaring more hosts than the platform allows.
+   */
+  readonly allowedHosts: readonly string[];
 }
 
 export interface GateExecution {
@@ -64,6 +80,7 @@ export interface RuntimeProvider {
   runGate(request: {
     readonly projectId: ProjectId;
     readonly workerId: WorkerId;
+    readonly taskId: TaskId;
     readonly gate: GateKind;
     readonly stack: StackProfile;
   }): Promise<GateExecution>;
@@ -140,4 +157,37 @@ export interface SecretBroker {
     readonly names: readonly string[];
   }): Promise<{ readonly injected: readonly string[] }>;
   listNames(request: { readonly projectId: ProjectId }): Promise<readonly string[]>;
+}
+
+/**
+ * Artifacts — build output, test logs, review reports.
+ *
+ * Scoped per project by construction: `put` takes a project, `get` takes a reference that must have
+ * been produced for that project. An artifact reference from project A must not resolve while acting
+ * for project B, which is asserted against the local adapter and must be asserted against Cloud
+ * Storage in M3.
+ */
+export interface ArtifactStore {
+  put(request: {
+    readonly projectId: ProjectId;
+    readonly taskId: TaskId;
+    readonly name: string;
+    readonly content: string;
+  }): Promise<{ readonly ref: string }>;
+  get(request: { readonly projectId: ProjectId; readonly ref: string }): Promise<string>;
+  list(request: { readonly projectId: ProjectId }): Promise<readonly string[]>;
+}
+
+/**
+ * A credential is bound to exactly one repository. The adapter refuses to use it against any other,
+ * which is what makes "a token for A cannot push to B" a checked property rather than a scoping
+ * promise made by the token issuer.
+ */
+export interface RepositoryCredential {
+  readonly projectId: ProjectId;
+  readonly owner: string;
+  readonly name: string;
+  /** Short-lived. Never persisted; the adapter holds it only for the duration of a call. */
+  readonly token: string;
+  readonly expiresAt: string;
 }

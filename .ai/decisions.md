@@ -6,6 +6,56 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — The shared-project topology is reopened; M1 proves the ports locally
+
+**Decision.** Undo the assumption that one GCP project with a separate Firestore database is a
+security boundary. Record a comparison of three topologies and recommend a dedicated GCP project.
+Implement M1 as topology-neutral: Firestore adapter against the emulator, runtime against real
+processes and a real git repository, isolation suite against local adapters. Provision nothing.
+
+**Reasoning.** The earlier entry (below) treated the separate `dam` database as one of four
+mitigations. It is not a mitigation at all: Firestore IAM is project-scoped, there is no per-database
+IAM resource, and the Admin SDK bypasses Security Rules. Worse, project-level roles that any
+sufficiently broad binding would grant — `roles/iam.serviceAccountUser`, `roles/storage.admin`,
+`roles/firebaserules.admin` — reach the studio's Hosting surface and its `/admindash` data. The
+prohibition on those bindings was a policy document, not a mechanism. A boundary that exists only
+because nobody has typed the wrong `gcloud` command is not a boundary.
+
+The comparison is in `platform/docs/security-architecture-review-2026-12-13.md`: the shared project
+(rejected), a dedicated project for the platform (recommended), and a project per managed application
+(not now — it requires giving the platform project-creation authority, which means the platform holds
+the keys to every boundary it creates).
+
+**Three implementation decisions inside M1, each of which replaced something weaker.**
+
+1. **The developer capability guard was deleted, not preserved.** It asked the policy matrix whether a
+   developer may write its own workspace, which is always true, so it could never deny anything. It is
+   replaced by `checkSandbox()`, which compares the runtime's claim against values the runtime does not
+   control: the operator's root for the project, whether the workspace is writable, and the platform's
+   egress allowlist. Four deny paths, each exercised by a test, each suspending the task and recording
+   `security.denied` before any agent runs.
+2. **Idempotency keys are per logical write, and key reuse is an error.** M1's first integration run
+   failed because two engines each started their id counters at 1, so an idempotent store handed back a
+   `task.created` event to an append that meant `gate.recorded` and silently reset a projection to
+   `pending`. The store now refuses a key reused for a different event
+   (`IDEMPOTENCY_KEY_REUSED`). The test double was fixed too, but the production-relevant fix is the
+   guard: a collision must be a stack trace, not a quiet state change.
+3. **The sandbox guard is tested at the boundary, not as a function.** `tests/engine.test.ts` asserts
+   the agent is never invoked and `security.denied` carries the right reason; the local adapters are
+   tested for their own refusals (unknown project, repository outside sandbox, foreign credential,
+   protected branch, cross-project artifact reference, cross-project secret namespace).
+
+**What this rules out.** No document may describe cloud-level isolation as working. The statuses in
+`platform/PROJECT_ISOLATION.md` §5 and `platform/tests/isolation/manifest.ts` are the authority, and a
+test fails if a `cloud-required` check is ever described as enforced. Moving to a dedicated project is
+a precondition for M3, not a nice-to-have — migrating a running platform between projects is an
+incident, not a refactor.
+
+**Verification.** `cd platform && npm run verify` (typecheck + 599 tests) and `npm run test:emulator`
+(12 tests). Root `npm run build` still prints `prerender: injected 27,915 bytes`. Nothing was deployed.
+
+---
+
 ## 2026-12-13 — DEV AGENT MANAGER lives in `platform/`, in the same GCP project
 
 **Decision.** Build the autonomous multi-project development platform in this repository, as a
@@ -41,6 +91,10 @@ forbidden — it is recorded in `platform/ROADMAP.md` as a revisit trigger.
 on demand) and the GitHub credential model (GitHub App installation tokens, one repository each) were
 put to the operator as questions and the question was dismissed. Both were built into the design as
 the recommended option, and both are cheap to change at M2/M3 — before anything is provisioned.
+
+**Superseded in part, same day.** The IAM reasoning above does not survive review: see the entry
+"2026-12-13 — The shared-project topology is reopened". The repository/package layout decisions in this
+entry stand; the project-topology decision does not.
 
 **Verification.** `cd platform && npm run verify` runs `tsc` and 551 tests. The root `npm run build`
 still prints `prerender: injected 27,915 bytes`. Both were executed, not inferred.

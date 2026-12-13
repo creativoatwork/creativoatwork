@@ -127,7 +127,12 @@ cross-project retrieval, and no conversation that persists between tasks.
 - The event log is partitioned by `projectId`; a query for one project cannot return another's rows.
   This is enforced by the store and by the projection, not by convention.
 - The workspace is the only filesystem an agent can see. There is no shared mount, no parent directory
-  that contains other projects, and no home directory containing credentials.
+  that contains other projects, and no home directory containing credentials. The engine checks the
+  runtime's claim about that path before invoking any agent, and refuses a workspace outside the
+  project's root — see `PROJECT_ISOLATION.md` §4.2.
+- A read-only role is handed a workspace the runtime reports as read-only, and the engine refuses a
+  write-capable invocation against a read-only workspace. Reviewing is therefore not a promise the
+  reviewer makes; it is a restriction of the sandbox it is given.
 - Credentials are injected into the process environment by the runtime. No agent has an API to read a
   secret, so an agent cannot dump its own environment into a commit without also committing the value
   — which the `security` gate and a secret scanner catch, and which is why injection is scoped to one

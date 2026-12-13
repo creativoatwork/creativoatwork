@@ -188,7 +188,11 @@ different actor from the implementer.
 | Review approves with no artifact | Treated as a rejection | `ready` |
 | Verification rejects | Correction | `ready` |
 | Runtime throws while preparing a workspace | Correction attributable to infrastructure | `ready` |
-| Runtime returns another project's workspace | `security.denied` + immediate suspension | `suspended` (`workspace-scope-violation`) |
+| Runtime returns another project's workspace | `security.denied` + immediate suspension, agent not invoked | `suspended` (`isolation-violation`) |
+| Workspace path is outside the project root | `security.denied` + suspension | `suspended` (`isolation-violation`) |
+| Write-capable role handed a read-only workspace | `security.denied` + suspension | `suspended` (`isolation-violation`) |
+| Sandbox declares non-allowlisted egress | `security.denied` + suspension | `suspended` (`isolation-violation`) |
+| Event append outcome ambiguous (committed, no answer) | Retried with the same idempotency key | unchanged; one event |
 | Gate cannot run in this stack | Recorded `skipped`, evaluated as unsatisfied | `ready` → `suspended` |
 | Budget exhausted | Blocker recorded, task parked | `suspended` |
 | Corruption in the log | Throws; no silent repair | engine refuses to start |

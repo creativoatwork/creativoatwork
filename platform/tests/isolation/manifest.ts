@@ -1,0 +1,224 @@
+/**
+ * The isolation manifest.
+ *
+ * Every cross-project attack the platform must resist, with an honest status. This file exists so
+ * that "isolated" is a list of checks rather than an adjective, and so that a status can only be
+ * promoted by changing this record — which is visible in review.
+ *
+ * Statuses:
+ *   enforced-local  A test in this repository exercises the boundary with real adapters and fails if
+ *                   it weakens.
+ *   emulator        Enforced by rules or configuration, verified against the Firebase emulator.
+ *   partial-local   The decision is checked in code, but the mechanism that would stop a bypass
+ *                   (kernel, firewall, cloud IAM) does not exist locally.
+ *   cloud-required  Cannot be exercised without the per-project VM, real service accounts and a
+ *                   real network. Nothing may describe these as enforced.
+ */
+
+export type IsolationCategory =
+  | 'filesystem'
+  | 'credentials'
+  | 'environment'
+  | 'repository'
+  | 'logs-artifacts'
+  | 'database'
+  | 'processes'
+  | 'network';
+
+export type IsolationStatus = 'enforced-local' | 'emulator' | 'partial-local' | 'cloud-required';
+
+export interface IsolationCheck {
+  readonly id: string;
+  readonly category: IsolationCategory;
+  readonly status: IsolationStatus;
+  /** The attack, stated as an attempt. */
+  readonly spec: string;
+  /** Where the check lives, when it is exercised. */
+  readonly evidence: string;
+  /** Milestone that will make a cloud-required check real. */
+  readonly milestone?: string;
+}
+
+export const ISOLATION_CHECKS: readonly IsolationCheck[] = [
+  {
+    id: 'fs-engine-path-containment',
+    category: 'filesystem',
+    status: 'enforced-local',
+    spec: "A runtime declares a workspace path outside project A's root; the engine refuses to invoke an agent.",
+    evidence: 'tests/engine.test.ts',
+  },
+  {
+    id: 'fs-engine-prefix-sibling',
+    category: 'filesystem',
+    status: 'enforced-local',
+    spec: 'A workspace path shares a prefix with the project root (/srv/dam/a vs /srv/dam/a-evil).',
+    evidence: 'tests/engine.test.ts',
+  },
+  {
+    id: 'fs-runtime-unknown-project',
+    category: 'filesystem',
+    status: 'enforced-local',
+    spec: 'A gate or workspace is requested for a project the runtime does not own.',
+    evidence: 'tests/integration/local-loop.test.ts',
+  },
+  {
+    id: 'fs-runtime-repository-outside-sandbox',
+    category: 'filesystem',
+    status: 'enforced-local',
+    spec: "A project's repository path is configured outside its sandbox.",
+    evidence: 'tests/integration/local-loop.test.ts',
+  },
+  {
+    id: 'fs-readonly-review-sandbox',
+    category: 'filesystem',
+    status: 'enforced-local',
+    spec: 'A write-capable phase is handed a workspace reported read-only.',
+    evidence: 'tests/engine.test.ts',
+  },
+  {
+    id: 'secret-no-value-api',
+    category: 'credentials',
+    status: 'enforced-local',
+    spec: 'Any caller asks the broker for a secret value.',
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'secret-cross-project-namespace',
+    category: 'credentials',
+    status: 'enforced-local',
+    spec: "Project A asks for a secret that exists only under project B's namespace.",
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'secret-name-traversal',
+    category: 'credentials',
+    status: 'enforced-local',
+    spec: 'A secret name contains path traversal (../../proj-beta/secrets/TOKEN).',
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'env-no-inheritance',
+    category: 'environment',
+    status: 'enforced-local',
+    spec: "A gate process tries to read a variable that exists only in the worker's own environment.",
+    evidence: 'tests/integration/local-loop.test.ts',
+  },
+  {
+    id: 'env-scoped-injection',
+    category: 'environment',
+    status: 'enforced-local',
+    spec: "Project B's child process looks for a secret injected for project A.",
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'repo-credential-scope',
+    category: 'repository',
+    status: 'enforced-local',
+    spec: "A credential issued for project A's repository is used against project B's.",
+    evidence: 'tests/integration/repository.test.ts',
+  },
+  {
+    id: 'repo-protected-branch',
+    category: 'repository',
+    status: 'enforced-local',
+    spec: 'An agent pushes to main, master, production or a non-dam/ branch.',
+    evidence: 'tests/integration/repository.test.ts',
+  },
+  {
+    id: 'repo-github-server-side',
+    category: 'repository',
+    status: 'cloud-required',
+    spec: "Project A's installation token is used against project B's repository, at the GitHub API.",
+    evidence: 'none — requires a real GitHub App installation',
+    milestone: 'M3',
+  },
+  {
+    id: 'artifact-cross-project-ref',
+    category: 'logs-artifacts',
+    status: 'enforced-local',
+    spec: "A reference minted for project A is resolved while acting for project B.",
+    evidence: 'tests/integration/local-loop.test.ts',
+  },
+  {
+    id: 'artifact-traversal',
+    category: 'logs-artifacts',
+    status: 'enforced-local',
+    spec: 'An artifact name or task id contains path traversal.',
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'artifact-list-scoped',
+    category: 'logs-artifacts',
+    status: 'enforced-local',
+    spec: "Listing project B's artifacts as project A returns nothing of B's.",
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'db-client-access-denied',
+    category: 'database',
+    status: 'emulator',
+    spec: 'An unauthenticated or authenticated client reads or writes the platform database.',
+    evidence: 'tests/integration/emulator/firestore-rules.test.ts',
+    milestone: 'M1',
+  },
+  {
+    id: 'db-worker-has-no-firestore-iam',
+    category: 'database',
+    status: 'cloud-required',
+    spec: "A worker principal attempts any Firestore operation.",
+    evidence: 'none — the control plane is the only Firestore principal by construction',
+    milestone: 'M3',
+  },
+  {
+    id: 'db-cross-project-query',
+    category: 'database',
+    status: 'enforced-local',
+    spec: "Project A's event projection is asked for project B's events.",
+    evidence: 'tests/isolation/isolation.test.ts',
+  },
+  {
+    id: 'proc-no-spawn-before-authorization',
+    category: 'processes',
+    status: 'enforced-local',
+    spec: 'A gate is requested for a foreign or unregistered project; no process starts.',
+    evidence: 'tests/integration/local-loop.test.ts',
+  },
+  {
+    id: 'proc-os-user-separation',
+    category: 'processes',
+    status: 'cloud-required',
+    spec: "A process in project A's sandbox inspects or signals project B's processes.",
+    evidence: 'none — locally every process runs as the operator',
+    milestone: 'M3',
+  },
+  {
+    id: 'net-egress-allowlist',
+    category: 'network',
+    status: 'partial-local',
+    spec: 'A sandbox declares egress to a host the platform allowlist does not name.',
+    evidence: 'tests/engine.test.ts',
+  },
+  {
+    id: 'net-vm-to-vm',
+    category: 'network',
+    status: 'cloud-required',
+    spec: "From project A's VM, connect to project B's internal address on any port.",
+    evidence: 'none — needs the VM network',
+    milestone: 'M3',
+  },
+  {
+    id: 'net-egress-firewall',
+    category: 'network',
+    status: 'cloud-required',
+    spec: 'A process in the sandbox connects to a host outside the allowlist.',
+    evidence: 'none — the allowlist check is policy, not a firewall',
+    milestone: 'M3',
+  },
+];
+
+export const CHECKS_BY_STATUS = {
+  enforcedLocal: ISOLATION_CHECKS.filter((check) => check.status === 'enforced-local'),
+  emulator: ISOLATION_CHECKS.filter((check) => check.status === 'emulator'),
+  partialLocal: ISOLATION_CHECKS.filter((check) => check.status === 'partial-local'),
+  cloudRequired: ISOLATION_CHECKS.filter((check) => check.status === 'cloud-required'),
+} as const;

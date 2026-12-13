@@ -19,37 +19,32 @@ These are facts about the host repository, not preferences, and they shape every
 
 ## 2. Where this runs
 
-The stated intention was a separate cloud control plane. The choice made for this phase is to use
-the **existing `creativoatwork-54e65` project** rather than a second GCP project. That is a deliberate
-trade with a real cost, recorded here rather than hidden.
+The stated intention was a separate cloud control plane. The first foundation phase reused the
+existing `creativoatwork-54e65` project with a Firestore database named `dam`; **that decision is now
+under review and should not be relied on.**
 
-**What one project buys:** no new billing relationship, one Firebase Auth tenant (the same
-allowlisted accounts that already use `/admindash`), a `cleanUrls` deploy that needs no cross-project
-IAM, and a Hosting rewrite that could later reach Cloud Run without CORS.
+The review found that a separate Firestore database is not an IAM boundary: Firestore IAM is
+project-scoped, the Admin SDK bypasses Security Rules, and any principal in the shared project can be
+granted rights over the studio's Hosting surface. Full comparison, options and recommendation:
+[`docs/security-architecture-review-2026-12-13.md`](./docs/security-architecture-review-2026-12-13.md).
 
-**What it costs:** every identity in this platform lives in the same IAM universe as the studio
-website. A mistake in a service-account binding is a mistake next to production Hosting.
+**Recommendation, pending operator sign-off: move DEV AGENT MANAGER to its own GCP project.** Nothing
+is provisioned either way, and M1 is deliberately topology-neutral — the Firestore adapter takes a
+database handle, not a project name — so the move costs one constructor argument and a set of
+`gcloud` commands.
 
-**The four mitigations, all of which are requirements rather than suggestions:**
+Until the decision is made:
 
-1. **A dedicated Firestore database.** Firestore supports multiple named databases per project. The
-   platform uses a database named `dam`; the site keeps `(default)`. Rules are per-database, so the
-   site's catch-all deny never governs platform data and the platform's rules never widen the site's.
-2. **No Hosting authority anywhere in the platform.** Neither the control plane service account
-   nor any worker service account gets `roles/firebasehosting.admin`, `roles/firebase.admin`, or
-   `roles/owner`. A compromised platform component cannot change, deploy or delete the website.
-   Publishing the dashboard is an operator action performed by the operator's own credentials.
-3. **One identity holds platform data.** Only the control plane's service account gets Firestore
-   access. Workers get **none** — not read, not write. Firestore IAM is project-scoped and cannot be
-   narrowed to one database, which is exactly why exactly one component may hold it.
-4. **Separate secrets.** Every secret is a distinct Secret Manager secret with an IAM binding to a
-   single service account. There is no shared "platform secrets" secret.
+- No platform component acquires a project-scoped credential.
+- No service account, database, bucket, secret or network is created.
+- No document in this repository describes the platform as isolated at the project level.
 
-**The residual risk, stated plainly.** Firestore IAM (`roles/datastore.user`) is project-wide. The
-control plane's service account can therefore technically read the site's `(default)` database, which
-holds the studio's private project list. That list is low-sensitivity and already exported as JSON
-by hand. It is not zero risk, and the fix — a second GCP project — remains available and is recorded
-in `ROADMAP.md` as a revisit trigger rather than as a deferred nice-to-have.
+The four mitigations the earlier design relied on remain accurate as descriptions of what was
+planned, and insufficient as a boundary: a dedicated database, no Hosting authority for platform
+identities, Firestore access for the control plane only, and one secret per credential. The last two
+are still requirements under either topology; the first two become unnecessary in a dedicated
+project.
+
 
 ## 3. Components
 
@@ -139,21 +134,43 @@ domain/  ←  orchestrator/  ←  adapters/  ←  entry points (Cloud Run handle
   no project, so a caller cannot forget to scope a call.
 - **`orchestrator/`** reads the domain and the ports and nothing else. It has no filesystem, no
   network and no model client.
+- **`orchestrator/workspace-guard.ts`** is the one place a runtime's claim about a sandbox is
+  checked against configuration the runtime does not control: the project's root, whether the
+  workspace is writable, and the platform's egress allowlist. Every check there has a deny path.
 - **`adapters/`** implement ports. One adapter per concern. A new project stack means a new adapter,
   never a change to the state machine.
 
 A second rule: **the dashboard imports `src/index.ts` and the ports only**. It never reaches into
 `domain/` internals, so the state machine can change without a dashboard rewrite.
 
+### 4.1 Adapters that exist today
+
+| Port | Adapter | Status |
+|---|---|---|
+| `EventLog` | `JsonlEventLog` — fsynced, idempotent by key | Local. Used by the integration suite. |
+| `EventLog` | `FirestoreEventLog` — transactional `seq`, document id = idempotency key | Emulator-verified. Not deployed. |
+| `RuntimeProvider` | `LocalRuntime` — real directories, real processes, constructed environment | Local proof of the per-VM design |
+| — | `LocalGitRepository` — real git, branch and credential authorization | Local proof; the real push is M3 |
+| `SecretBroker` | `FileSecretBroker` — `inject`/`listNames` only, no value API | Local proof |
+| `ArtifactStore` | `FileArtifactStore` — project-prefixed refs, cross-project refusal | Local proof |
+| `AgentRunner` | none | M3 — the model CLIs are not wired yet |
+| `GitHubClient` | none | M2 |
+| `RuntimeProvider` | `ComputeEngineRuntime` | M3 |
+
+`FirestoreEventLog` is deliberately not exported from `src/index.ts`: importing it pulls in the
+Firestore client SDK, and the local suite has no reason to load that.
+
+
 ## 5. Data model
 
-Database `dam` (Native mode, `nam5`, same region as the site). All documents carry `projectId`.
+A Firestore database (Native mode, `nam5`), name and project **pending the §2 decision**. All
+documents carry `projectId`.
 
 | Collection | Shape | Written by |
 |---|---|---|
 | `projects/{projectId}` | repo owner/name, stack profile, status (`active`/`paused`/`quarantined`), worker state, `createdAt`/`updatedAt` | Control plane; stack profile confirmed by operator |
 | `tasks/{taskId}` | read model of the task projection: state, attempt, milestone, blocker | Control plane (derived, rebuildable) |
-| `events/{seq}` | `{seq, type, at, projectId, taskId, …payload}` — append-only | Control plane only |
+| `events/{id}` | `{id, seq, type, at, projectId, taskId, …payload}` — append-only; `id` is the caller's idempotency key | Control plane only |
 | `approvals/{id}` | action, resource, `approvedBy`, `at`, expiry | Operator, through the control plane |
 | `counters/events` | `{seq}` | Control plane, inside a transaction |
 
@@ -161,10 +178,16 @@ Database `dam` (Native mode, `nam5`, same region as the site). All documents car
 would mean replaying every event on every page load. `tasks/{taskId}` is a cache that can be deleted
 and rebuilt, and `ROADMAP.md` includes the rebuild path so it is never the only copy.
 
-**Sequence allocation.** Firestore has no auto-increment. `POST` allocates `seq` in a transaction
-against `counters/events`, then creates `events/{seq}`. That serialises event appends to roughly one
-per second, which is fine for a task scheduler ticking every minute and is documented as the first
-thing to replace (Spanner, or a per-project counter) if tick rate ever matters.
+**Sequence allocation.** Firestore has no auto-increment. An append allocates `seq` in a transaction
+against the counter document, then creates `events/{id}`. That serialises event appends to roughly one
+per second, which is fine for a task scheduler ticking every minute and is the first thing to replace
+(Spanner, or a per-project counter) if tick rate ever matters.
+
+**Idempotency.** The document id is the writer's idempotency key, generated once per logical append
+and reused across retries. A retried append returns the stored event; a key reused for a *different*
+event throws `IDEMPOTENCY_KEY_REUSED`. Without that distinction, two writers whose counters collide
+would silently exchange events and corrupt a projection — which is exactly what happened in the test
+double before it was fixed. See `src/orchestrator/idempotency.ts`.
 
 ## 6. Control-plane API
 

@@ -51,23 +51,37 @@ export class ManualClock implements Clock {
   }
 }
 
+/**
+ * Ids are unique per *instance as well as per call*.
+ *
+ * A per-instance counter restarting at 1 is how two engines in one test both produce `evt_0001`,
+ * which made an idempotent store hand back the wrong event and corrupted a projection. Uniqueness
+ * is the property the store relies on, so the double provides it the way production does.
+ */
 export class SequentialIds implements IdGenerator {
+  private static instances = 0;
   private counter = 0;
+  private readonly instance = SequentialIds.instances++;
 
   next(prefix: string): string {
     this.counter += 1;
-    return `${prefix}_${String(this.counter).padStart(4, '0')}`;
+    const instance = this.instance.toString(36);
+    return `${prefix}_${instance}${String(this.counter).padStart(4, '0')}`;
   }
 }
 
 export class MemoryEventLog implements EventLog {
   private readonly events: DomainEvent[] = [];
+  private readonly byKey = new Map<string, DomainEvent>();
   private seq = 0;
 
-  async append(event: NewEvent): Promise<DomainEvent> {
+  async append(event: NewEvent, idempotencyKey: string): Promise<DomainEvent> {
+    const existing = this.byKey.get(idempotencyKey);
+    if (existing) return existing;
     this.seq += 1;
-    const stored = { ...event, seq: this.seq } as DomainEvent;
+    const stored = { ...event, id: idempotencyKey, seq: this.seq } as DomainEvent;
     this.events.push(stored);
+    this.byKey.set(idempotencyKey, stored);
     return stored;
   }
 
@@ -81,8 +95,12 @@ export class FakeRuntime implements RuntimeProvider {
   readonly prepared: { taskId: TaskId; branch: BranchName }[] = [];
   readonly released: ProjectId[] = [];
   prepareError: Error | null = null;
-  /** Set to simulate an adapter that resolves the wrong project's workspace. */
+
+  /** Sabotage switches. Each simulates one way a runtime adapter can misreport its workspace. */
   workspaceProject: ProjectId | null = null;
+  workspacePath: string | null = null;
+  workspaceWritable: boolean | null = null;
+  workspaceHosts: readonly string[] | null = null;
 
   setGate(gate: GateKind, execution: Partial<GateExecution> & { exitCode: number }): void {
     this.gates.set(gate, {
@@ -113,14 +131,19 @@ export class FakeRuntime implements RuntimeProvider {
     return {
       projectId: this.workspaceProject ?? request.projectId,
       workerId: request.workerId,
-      path: `/srv/dam/${String(request.projectId)}/workspace/${String(request.taskId)}`,
+      path:
+        this.workspacePath ??
+        `/srv/dam/${String(request.projectId)}/workspaces/${String(request.taskId)}`,
       branch: request.branch,
+      writable: this.workspaceWritable ?? true,
+      allowedHosts: this.workspaceHosts ?? DEFAULT_WORKSPACE_HOSTS,
     };
   }
 
   async runGate(request: {
     readonly projectId: ProjectId;
     readonly workerId: WorkerId;
+    readonly taskId: TaskId;
     readonly gate: GateKind;
     readonly stack: StackProfile;
   }): Promise<GateExecution> {
@@ -199,6 +222,16 @@ export const IDS = {
 } as const;
 
 export const WORKER: WorkerId = workerId('worker-1');
+
+/** The default egress a test sandbox declares. Matches the platform allowlist in `build()`. */
+export const DEFAULT_WORKSPACE_HOSTS: readonly string[] = ['registry.npmjs.org', 'api.github.com'];
+
+/** Where the fake runtime claims workspaces live. The engine checks paths against this root. */
+export const WORKSPACE_ROOT = '/srv/dam';
+
+export function workspaceRootFor(project: ProjectId): string {
+  return `${WORKSPACE_ROOT}/${String(project)}`;
+}
 
 export const STACK: StackProfile = {
   frontend: 'react',

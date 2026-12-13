@@ -21,6 +21,8 @@ import {
   ScriptedAgents,
   SequentialIds,
   WORKER,
+  DEFAULT_WORKSPACE_HOSTS,
+  workspaceRootFor,
   approvedResponse,
   rejectedResponse,
 } from './support/doubles.ts';
@@ -49,6 +51,8 @@ function build(options: {
     workerId: options.workerId ?? WORKER,
     leaseTtlMs: 60_000,
     stackFor: () => STACK,
+    workspaceRootFor,
+    egressAllowlist: DEFAULT_WORKSPACE_HOSTS,
   });
   return { orchestrator, clock, log, runtime, agents };
 }
@@ -221,6 +225,8 @@ describe('separation of duties', () => {
           identities: { ...IDS, reviewer: IDS.developer },
           workerId: WORKER,
           stackFor: () => STACK,
+          workspaceRootFor,
+          egressAllowlist: DEFAULT_WORKSPACE_HOSTS,
         }),
     ).toThrow(/IDENTITY_COLLISION|distinct identities/);
   });
@@ -274,30 +280,106 @@ describe('separation of duties', () => {
   });
 });
 
-describe('project isolation at the workspace boundary', () => {
-  it('stops before invoking the agent if the runtime returns another project’s workspace', async () => {
+describe('sandbox boundary enforcement', () => {
+  async function denialFor(sabotage: (runtime: FakeRuntime) => void) {
     const runtime = new FakeRuntime();
-    runtime.workspaceProject = OTHER_PROJECT;
+    sabotage(runtime);
     const log = new MemoryEventLog();
     const agents = new ScriptedAgents();
     const { orchestrator } = build({ runtime, log, agents });
 
     const task = await createTask(orchestrator);
     await orchestrator.tick(); // pending → ready
-    await orchestrator.tick(); // implementation: scope check fails
+    await orchestrator.tick(); // implementation: boundary check runs first
+
+    const denials = (await log.read()).filter((event) => event.type === 'security.denied');
+    return { task, final: orchestrator.get(task.id), denials, agents };
+  }
+
+  it('refuses a workspace owned by another project, before the agent runs', async () => {
+    const { final, denials, agents } = await denialFor((runtime) => {
+      runtime.workspaceProject = OTHER_PROJECT;
+    });
+
+    expect(final.state).toBe('suspended');
+    expect(final.blocker?.reason).toBe('isolation-violation');
+    expect(agents.count('developer')).toBe(0);
+    expect(denials).toHaveLength(1);
+    const denial = denials[0];
+    if (denial?.type === 'security.denied') {
+      expect(denial.reason).toBe('cross-project');
+      expect(denial.principal).toContain('agent:developer');
+    }
+  });
+
+  it('refuses a workspace path outside the project root', async () => {
+    const { final, denials } = await denialFor((runtime) => {
+      runtime.workspacePath = `/srv/dam/${String(OTHER_PROJECT)}/workspaces/task_0001`;
+    });
+
+    expect(final.state).toBe('suspended');
+    const denial = denials[0];
+    if (denial?.type === 'security.denied') {
+      expect(denial.reason).toBe('workspace-outside-root');
+    }
+  });
+
+  it('refuses a path that merely shares a prefix with the project root', async () => {
+    // `/srv/dam/proj-alpha-evil` starts with `/srv/dam/proj-alpha`, which a naive prefix check
+    // would accept.
+    const { final } = await denialFor((runtime) => {
+      runtime.workspacePath = '/srv/dam/proj-alpha-evil/workspaces/task_0001';
+    });
+    expect(final.state).toBe('suspended');
+  });
+
+  it('refuses to implement in a read-only workspace', async () => {
+    const { final, denials } = await denialFor((runtime) => {
+      runtime.workspaceWritable = false;
+    });
+
+    expect(final.state).toBe('suspended');
+    const denial = denials[0];
+    if (denial?.type === 'security.denied') {
+      expect(denial.reason).toBe('workspace-not-writable');
+    }
+  });
+
+  it('refuses egress to a host the platform allowlist does not name', async () => {
+    const { final, denials } = await denialFor((runtime) => {
+      runtime.workspaceHosts = ['registry.npmjs.org', 'attacker.example.com'];
+    });
+
+    expect(final.state).toBe('suspended');
+    const denial = denials[0];
+    if (denial?.type === 'security.denied') {
+      expect(denial.reason).toBe('egress-host-not-allowlisted');
+    }
+  });
+
+  it('also stops a review when the sandbox claim fails', async () => {
+    const runtime = new FakeRuntime();
+    const log = new MemoryEventLog();
+    const agents = new ScriptedAgents();
+    const { orchestrator } = build({ runtime, log, agents });
+    const task = await createTask(orchestrator);
+
+    await orchestrator.tick(); // ready
+    await orchestrator.tick(); // implemented → testing
+    // The boundary breaks only once the read-only phase opens the sandbox again.
+    runtime.workspaceWritable = false;
+    runtime.workspacePath = `/srv/dam/${String(OTHER_PROJECT)}/workspaces/${String(task.id)}`;
+
+    await orchestrator.runUntilIdle();
 
     const final = orchestrator.get(task.id);
     expect(final.state).toBe('suspended');
-    expect(final.blocker?.reason).toBe('workspace-scope-violation');
-    // The agent must not have run at all: the boundary is checked before the model is invoked.
-    expect(agents.count('developer')).toBe(0);
-
-    const events = await log.read();
-    const denial = events.find((event) => event.type === 'security.denied');
-    expect(denial).toBeDefined();
-    if (denial && denial.type === 'security.denied') {
-      expect(denial.reason).toBe('cross-project');
-      expect(denial.resource).toContain(String(OTHER_PROJECT));
+    expect(agents.count('reviewer')).toBe(0);
+    const denials = (await log.read()).filter((event) => event.type === 'security.denied');
+    const last = denials.at(-1);
+    if (last?.type === 'security.denied') {
+      expect(last.principal).toContain('agent:reviewer');
+      expect(last.reason).toBe('workspace-outside-root');
     }
   });
 
@@ -337,7 +419,7 @@ describe('durability and recovery', () => {
         expiresAt: new Date(Date.parse(clock.now()) + 60_000).toISOString(),
       },
       branch: branchForTask(task.id),
-    });
+    }, `crash-${task.id}`);
 
     const agents = new ScriptedAgents();
     const second = build({ log, clock, agents });
@@ -376,7 +458,7 @@ describe('durability and recovery', () => {
         expiresAt: new Date(Date.parse(clock.now()) + 5_000).toISOString(),
       },
       branch: branchForTask(task.id),
-    });
+    }, `crash-${task.id}`);
 
     clock.advance(10_000);
     const second = build({ log, clock });

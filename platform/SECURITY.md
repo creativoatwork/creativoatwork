@@ -14,6 +14,11 @@ Read alongside `PROJECT_ISOLATION.md`, which covers the cross-project case in de
 | Project ↔ project | Nothing | See `PROJECT_ISOLATION.md` |
 | Agent ↔ platform | An unprivileged process in one sandbox | The scheduler, secrets, other projects |
 
+**Topology is unresolved.** The first foundation phase assumed a shared GCP project with a separate
+Firestore database; a review found that this is not an IAM boundary. Until the operator decides
+between the options in `docs/security-architecture-review-2026-12-13.md`, no project-scoped credential
+exists anywhere in this platform and no claim about cloud-level isolation is made here.
+
 The critical asymmetry: **the agent is inside the sandbox and is treated as hostile.** An agent is a
 language model driven by content from a repository that may itself be compromised. It is not a trusted
 component that occasionally misbehaves; it is an untrusted component that usually behaves well.
@@ -66,13 +71,20 @@ the platform uses attached service accounts on Cloud Run and GCE rather than key
 
 ## 4. Authorization
 
-Three independent checks, and a request must pass all three:
+Four independent checks, and a request must pass all four:
 
 1. **Authentication** — Firebase ID token verified server-side against Google's keys, or an OIDC
    token from the scheduler, or a service-account token from a worker.
 2. **Identity allowlist** — an operator UID list held in the control plane's environment. Not in the
    client, and not the same array as `/admindash`'s, so revoking one does not silently revoke both.
 3. **Capability** — `authorize()` in `src/domain/policy.ts`, deny-by-default, project-scoped.
+4. **Sandbox** — `checkSandbox()` in `src/orchestrator/workspace-guard.ts`, run before any agent is
+   invoked. It compares the runtime's claim against configuration the runtime does not control: the
+   project's root, whether the workspace is writable, and the egress allowlist. A violation suspends
+   the task and records `security.denied`; the agent never runs.
+
+Which of these is strongest depends on which one is hardest to lie to. The first three take values
+from the caller; the fourth compares the caller's claim against the operator's configuration.
 
 Client-side checks are convenience only. The dashboard's email gate hides a button; the server refuses
 the request. This mirrors the repository's existing stance that client-side authorization is not
@@ -90,7 +102,14 @@ authorization.
 | Model API keys | Secret | Secret Manager | — |
 
 Nothing above is stored in the site's `(default)` Firestore database, and nothing is stored in the
-repository.
+repository. Event documents carry identifiers, verdicts and exit codes — never source, never file
+contents, never a secret.
+
+**Event log integrity is a security property, not a convenience.** An event append carries an
+idempotency key chosen once per logical write and reused across retries, so an ambiguous write cannot
+become two events. A key reused for a *different* event is rejected (`IDEMPOTENCY_KEY_REUSED`) rather
+than silently resolved to the wrong one — the failure mode that corrupted a projection in the test
+double during M1 and would have been invisible in production.
 
 ## 6. Logging
 
@@ -129,8 +148,9 @@ decided to print.
 
 ## 9. What is not protected, stated plainly
 
-- **Nothing is deployed.** There is no running system to attack today. This document describes the
-  intended posture; `ROADMAP.md` tracks which controls exist.
+- **Nothing is deployed.** There is no running system to attack today. What exists is a local
+  adapter suite: real processes, real git, real files, and the Firestore emulator. `ROADMAP.md`
+  records which controls exist and `PROJECT_ISOLATION.md` §5 gives each one a status.
 - **A project's own code is trusted inside its own sandbox.** Its `postinstall` can read that
   project's injected credentials. The invariant protects other projects.
 - **Hosted model providers see the code they are asked to work on.** That is a disclosure to a vendor,
@@ -140,8 +160,10 @@ decided to print.
   trigger in `ROADMAP.md`.
 - **Model output is not trustworthy.** Every decision the platform makes is from a gate result, not
   from prose. A model cannot mark work complete by asserting it.
-- **This platform has not been penetration-tested.** It has 551 unit tests, including a 441-case
-  isolation matrix, and zero hours of adversarial testing against a running system.
+- **This platform has not been penetration-tested.** It has 599 local tests plus 12 emulator tests,
+  including a 441-case isolation matrix, and zero hours of adversarial testing against a running
+  system. A unit test that a policy returns `false` is not the same as a firewall that drops a
+  packet, and the documents are careful to distinguish the two.
 
 ## 10. Disclosure
 

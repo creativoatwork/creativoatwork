@@ -113,6 +113,7 @@ export function applyEvent(task: Task, event: DomainEvent): Task {
   }
 }
 
+/** Replays every task in the log, across all projects. The control plane's view. */
 export function replayTasks(events: readonly DomainEvent[]): Map<string, Task> {
   const ordered = [...events].sort((a, b) => a.seq - b.seq);
   const tasks = new Map<string, Task>();
@@ -136,8 +137,7 @@ export function replayTasks(events: readonly DomainEvent[]): Map<string, Task> {
 }
 
 /** Applies an event to an existing projection, keeping the live engine and replay in lockstep. */
-export function projectEventInto(tasks: Map<string, Task>, event: DomainEvent): void {
-  if (event.type === 'task.created') {
+export function projectEventInto(tasks: Map<string, Task>, event: DomainEvent): void {  if (event.type === 'task.created') {
     tasks.set(String(event.init.id), taskFromInit(event.init));
     return;
   }
@@ -150,4 +150,28 @@ export function projectEventInto(tasks: Map<string, Task>, event: DomainEvent): 
     );
   }
   tasks.set(key, applyEvent(task, event));
+}
+
+/**
+ * Everything the log holds about one project, and nothing about any other.
+ *
+ * Agent context is built from one project at a time. Filtering by `projectId` here rather than at
+ * each call site means a prompt builder cannot accidentally read across projects, and the filter is
+ * a single auditable expression instead of a convention repeated everywhere.
+ */
+export function eventsForProject(
+  events: readonly DomainEvent[],
+  projectId: string,
+): readonly DomainEvent[] {
+  return events
+    .filter((event) => String(event.projectId) === projectId)
+    .sort((a, b) => a.seq - b.seq);
+}
+
+/** A projection containing only one project's tasks. */
+export function replayProject(
+  events: readonly DomainEvent[],
+  projectId: string,
+): Map<string, Task> {
+  return replayTasks(eventsForProject(events, projectId));
 }
