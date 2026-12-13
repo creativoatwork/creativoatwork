@@ -73,7 +73,27 @@ export type RegistrationRejection =
   | 'reserved-cloud-project'
   | 'authorization-invalid'
   | 'invalid-identifier'
-  | 'invalid-repository';
+  | 'invalid-repository'
+  | 'invalid-stack';
+
+/**
+ * Product policy, kept explicitly separate from the security invariant.
+ *
+ * The one-application-one-Firebase-project rule is a security boundary and is not negotiable. The
+ * one-repository-per-application rule is a *product* policy: two applications sharing a checkout
+ * was judged confusing and hard to reason about, not unsafe. Keeping the two in different variables
+ * means a future decision about repositories cannot be mistaken for a decision about projects.
+ */
+export interface RegistrationPolicy {
+  /**
+   * Allow two applications to point at the same GitHub repository.
+   *
+   * Default `false`. When enabled, each application must still have its own Firebase project, its
+   * own worker, its own secrets and its own branches — the repository is shared source, nothing
+   * else. See `docs/repository-policy.md`.
+   */
+  readonly allowSharedRepository?: boolean;
+}
 
 export interface RegistrationContext {
   readonly existing: readonly ApplicationRecord[];
@@ -85,6 +105,7 @@ export interface RegistrationContext {
    * an agent identity is rejected: an agent must not be able to widen the platform's scope.
    */
   readonly operatorActors: readonly ActorId[];
+  readonly policy?: RegistrationPolicy;
 }
 
 export type RegistrationResult =
@@ -101,6 +122,40 @@ export function cloudProjectKey(id: CloudProjectId | string): string {
 
 export function repositoryKey(repository: { owner: string; name: string }): string {
   return `${repository.owner.trim().toLowerCase()}/${repository.name.trim().toLowerCase()}`;
+}
+
+const STACK_VALUES = {
+  frontend: ['react', 'next', 'vue', 'svelte', 'astro', 'static', 'unknown'],
+  language: ['typescript', 'javascript', 'python', 'other', 'unknown'],
+  packageManager: ['npm', 'pnpm', 'yarn', 'none', 'unknown'],
+  hosting: ['firebase', 'vercel', 'cloudflare', 'netlify', 'unknown'],
+  database: ['firestore', 'postgres', 'supabase', 'mongo', 'sqlite', 'none', 'unknown'],
+  testRunners: ['vitest', 'playwright', 'jest', 'pytest', 'none', 'unknown'],
+} as const;
+
+/** Returns a description of the first problem, or null. */
+export function validateStack(stack: unknown): string | null {
+  if (typeof stack !== 'object' || stack === null) return 'Stack profile must be an object.';
+  const record = stack as Record<string, unknown>;
+  for (const [field, allowed] of Object.entries(STACK_VALUES)) {
+    if (field === 'testRunners') {
+      if (!Array.isArray(record.testRunners)) return 'stack.testRunners must be an array.';
+      for (const runner of record.testRunners) {
+        if (!(allowed as readonly unknown[]).includes(runner)) {
+          return `stack.testRunners contains "${String(runner)}".`;
+        }
+      }
+      continue;
+    }
+    if (!(allowed as readonly unknown[]).includes(record[field])) {
+      return `stack.${field} is "${String(record[field])}", which is not a known value.`;
+    }
+  }
+  if (record.confidence !== 'high' && record.confidence !== 'low') {
+    return 'stack.confidence must be "high" or "low".';
+  }
+  if (!Array.isArray(record.signals)) return 'stack.signals must be an array.';
+  return null;
 }
 
 export function registerApplication(
@@ -132,6 +187,13 @@ export function registerApplication(
       code: 'invalid-repository',
       detail: `"${owner}/${name}" is not a GitHub owner/repository pair.`,
     };
+  }
+
+  // The type says `StackProfile`, but a registry fed from an HTTP body has no such guarantee, and a
+  // bogus language would later produce gate commands nothing can run.
+  const stackIssue = validateStack(input.stack);
+  if (stackIssue) {
+    return { ok: false, code: 'invalid-stack', detail: stackIssue };
   }
 
   const approvedBy = input.authorization.approvedBy.trim();
@@ -173,13 +235,17 @@ export function registerApplication(
           'collections or service accounts inside one project are not acceptable.',
       };
     }
-    if (repositoryKey(existing.repository) === repositoryKey({ owner, name })) {
+    if (
+      context.policy?.allowSharedRepository !== true &&
+      repositoryKey(existing.repository) === repositoryKey({ owner, name })
+    ) {
       return {
         ok: false,
         code: 'duplicate-repository',
         detail:
           `${owner}/${name} is already registered to application ${String(existing.id)}. ` +
-          'Two applications sharing a checkout is the same isolation failure in another form.',
+          'One repository per application is a product policy; set ' +
+          'policy.allowSharedRepository to permit it. The Firebase project rule is unaffected.',
       };
     }
   }

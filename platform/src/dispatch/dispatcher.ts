@@ -107,6 +107,16 @@ export class OrchestratingDispatcher implements JobDispatcher {
         detail: `No application is registered for ${String(worker.applicationId)}.`,
       };
     }
+    if (String(application.cloudProjectId) !== String(worker.cloudProjectId)) {
+      return {
+        kind: 'denied',
+        code: 'identity-binding-mismatch',
+        detail:
+          `Worker ${String(worker.workerId)} is authenticated for cloud project ` +
+          `${String(worker.cloudProjectId)} but application ${String(application.id)} is ` +
+          `registered on ${String(application.cloudProjectId)}.`,
+      };
+    }
     if (!isDispatchable(application)) {
       return {
         kind: 'denied',
@@ -158,6 +168,39 @@ export class OrchestratingDispatcher implements JobDispatcher {
         `${String(worker.applicationId)}.`;
       await this.containIsolationFailure(worker, detail);
       return { kind: 'failed', code: 'isolation-violation', detail };
+    }
+
+    /**
+     * A claim is not an authorization to keep going.
+     *
+     * State can change between claiming and running — an operator quarantines an application,
+     * which is exactly when work must stop, not when the next claim is denied. Re-reading here is
+     * what makes quarantine take effect on executions already in flight.
+     */
+    const application = await this.options.applications.get(worker.applicationId);
+    if (!application) {
+      return {
+        kind: 'failed',
+        code: 'context-mismatch',
+        detail: `Application ${String(worker.applicationId)} is no longer registered.`,
+      };
+    }
+    if (String(application.cloudProjectId) !== String(worker.cloudProjectId)) {
+      return {
+        kind: 'failed',
+        code: 'context-mismatch',
+        detail:
+          `Worker ${String(worker.workerId)} is authenticated for ` +
+          `${String(worker.cloudProjectId)} but the application is registered on ` +
+          `${String(application.cloudProjectId)}.`,
+      };
+    }
+    if (!isDispatchable(application)) {
+      return {
+        kind: 'failed',
+        code: 'application-not-dispatchable',
+        detail: `Application ${String(application.id)} is "${application.status}".`,
+      };
     }
 
     try {
@@ -222,7 +265,13 @@ export class OrchestratingDispatcher implements JobDispatcher {
    * This is the check that a forged task id runs into.
    */
   private taskOf(worker: AuthenticatedWorker, taskId: TaskId): Task {
-    const task = this.options.engine.get(taskId);
+    let task: Task;
+    try {
+      task = this.options.engine.get(taskId);
+    } catch {
+      // An unknown id is a refusal, not a server error: the caller supplied it.
+      throw new DispatchError('task-not-found', `Task ${String(taskId)} is not known to the engine.`);
+    }
     if (task.projectId !== worker.applicationId) {
       throw new DispatchError(
         'task-not-in-application',

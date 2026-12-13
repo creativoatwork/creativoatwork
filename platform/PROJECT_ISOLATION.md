@@ -98,14 +98,18 @@ identifier as proof of identity.*
 
 A worker's application is derived from two things it cannot forge together:
 
-1. **A signed token** — HMAC-SHA256 over the payload. Editing the payload to name another
-   application breaks the signature.
-2. **An operator binding** — `workerId → applicationId`, recorded at provisioning time. A *correctly
-   signed* token that names an application the worker is not bound to is refused
-   (`WORKER_APPLICATION_MISMATCH`).
+1. **A token the platform verifies.** Locally, HMAC-SHA256 over a payload that names the worker.
+   In the cloud, a Google-signed identity token whose `sub` is the service account's unique id, whose
+   `aud` is this control plane, and whose signature is checked against Google's JWKS. `alg: none` and
+   HS256 are refused by name, because those are the two ways this check is bypassed.
+2. **An operator binding** — external identity → `applicationId`, recorded at provisioning time. A
+   *correctly signed* token for a workload nobody authorized is refused (`WORKER_NOT_BOUND`).
 
 The second check is the one that survives a leaked signing key, because the binding is data an agent
-never touches.
+never touches. With Google-issued tokens there is nothing to leak.
+
+**The token never names the application.** The HMAC token does and is cross-checked; the Google token
+does not, and a test proves that an `applicationId` claim inside one is ignored rather than trusted.
 
 The dispatch surface then takes no application id at all. Its methods accept an
 `AuthenticatedWorker`, filter the projection by the project that identity carries, and prove ownership

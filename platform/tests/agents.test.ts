@@ -257,6 +257,35 @@ describe('command executor', () => {
     expect(elapsed).toBeLessThan(4_000);
   });
 
+  it('kills the whole process group, so a grandchild cannot outlive the timeout', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dam-agent-group-'));
+    const pidFile = join(directory, 'grandchild.pid');
+    const { executor } = await scriptedExecutor(
+      `import { spawn } from 'node:child_process';
+       import { writeFileSync } from 'node:fs';
+       const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+       writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+       await new Promise((resolve) => setTimeout(resolve, 60000));`,
+    );
+
+    const failure = await executor
+      .invoke(invocation({ timeoutMs: 300 }), new AbortController().signal)
+      .catch((error: unknown) => error);
+    expect((failure as AgentFailure).code).toBe('provider-timeout');
+
+    // Give the SIGKILL a moment to land, then prove the grandchild is not running.
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const { readFileSync } = await import('node:fs');
+    const grandchild = Number(readFileSync(pidFile, 'utf8').trim());
+    let alive = true;
+    try {
+      process.kill(grandchild, 0);
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
+  });
+
   it('aborts when the caller’s signal fires', async () => {
     const { executor } = await scriptedExecutor(
       `await new Promise((resolve) => setTimeout(resolve, 5000));`,

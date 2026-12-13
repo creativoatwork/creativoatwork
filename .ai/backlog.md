@@ -4,30 +4,30 @@ Known gaps and candidate work, roughly by priority. Not a task tracker for in-fl
 
 ## platform/ — DEV AGENT MANAGER
 
-M2 is complete: identity, dispatch, agents, budgets, checkpoints, integrations and CI. Nothing is
-provisioned. `platform/ROADMAP.md` is the plan.
+M2 reviewed and accepted; M3-A prepared. Nothing is provisioned and nothing is deployed.
 
-- **The DAM project and the first managed application's project do not exist. This blocks M3.** The
-  operator creates them; the platform has no project-creation permission by design
-  (`platform/ARCHITECTURE.md` §10.3).
-- **One project per application is enforced in the registry, not in IAM.** The registry refuses a
-  duplicate and refuses the platform's own project, and a hand-edited registry fails to load. Whether
-  two provisioned projects are actually IAM-independent is untested, because neither exists.
-- **The worker token is a shared-secret HMAC.** Good enough for one platform controlling its own
-  workers; a leaked key lets an attacker mint tokens, and only the operator binding stops the ones
-  that name another application. M3 replaces it with GCE instance identity.
-- **The HTTP control-plane handler does not exist.** The dispatcher is a tested in-process contract;
-  wrapping it in HTTP needs the Firebase project that will mint operator tokens.
-- **Budgets cannot bound a provider that reports no usage.** A cost ceiling over unreported usage is
-  refused rather than silently unenforced, so the effective control for CLI agents today is duration.
-- **Branch protection is not configured.** The `security-gate` job exists in
-  `.github/workflows/platform.yml`; requiring it on `main` is a repository setting an operator must
-  enable. Until then CI is advisory.
-- **CI has never run.** The workflow is written and every command in it was executed locally, but the
-  first actual Actions run is unverified.
-- **Agents are not wired to real model CLIs.** `CommandAgentExecutor` is proven against shell scripts;
-  `opencode`, `codex` and `claude` are invoked for real only in M3.
-- **`dam` CLI and dashboard** remain M3/M5.
+- **Blocked on the operator.** `platform/docs/m3a-provisioning.md` F1–F27 and an approved budget
+  (≈ $48/month for one test application, ≈ $80 for the two the negative tests need) are the gate on
+  M3-B. No code depends on the answer.
+- **Cloud NAT dominates the cost**, not compute: two gateways cost more than two VMs run 20 h/month.
+  Recorded as a revisit trigger; changing it changes the network isolation model.
+- **Egress allowlisting is coarse and rots.** CIDR lists for GitHub and CDN-fronted registries admit
+  more than the intended host. A secure web proxy is the future fix; until then the compensating
+  control is that a worker holds no credential for anything it should not reach.
+- **The HMAC worker token is still the default in code.** Google identity verification is implemented
+  and tested; wiring it in is M3-B, and until then a leaked signing key mints tokens for any worker
+  (the operator binding still refuses ones naming another application).
+- **A captured, live identity token works until it expires** (≤ 1 h). Revocation via the binding closes
+  it immediately; both exist and `docs/m3a-acceptance-tests.md` T10 records the sequence rather than
+  claiming instant invulnerability.
+- **The metadata server is reachable inside the sandbox.** An agent can obtain its own worker's
+  identity token. Useful only against the control plane, with the application fixed by binding;
+  nested sandboxing is a future hardening step.
+- **No tested Firestore restore.** Export is planned in M3-B; an untested backup is not a backup.
+- **CI has never run on GitHub**, and branch protection is not configured. The `security-gate` job
+  exists; requiring it is a repository setting only the operator can apply.
+- **A single control plane is a single trust domain for metadata.** It can read every application's
+  task history; it cannot read workspaces or secrets.
 
 ## Security / correctness
 

@@ -205,6 +205,19 @@ export {
 } from './application/registry.ts';
 
 export {
+  bindingKeyOf,
+  GcpWorkerIdentity,
+  GoogleIdTokenVerifier,
+  GOOGLE_ISSUERS,
+  MAX_TOKEN_LIFETIME_SECONDS,
+  type GcpWorkerIdentityOptions,
+  type GoogleIdTokenClaims,
+  type GoogleIdTokenVerifierOptions,
+  type Jwk,
+  type JwkSet,
+} from './worker/gcp-identity.ts';
+
+export {
   InMemoryWorkerRegistry,
   WorkerAuthError,
   WorkerAuthenticator,

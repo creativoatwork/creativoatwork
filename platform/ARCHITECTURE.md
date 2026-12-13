@@ -37,13 +37,22 @@ database is not an IAM boundary: Firestore IAM is project-scoped, the Admin SDK 
 Rules, and project-level roles such as `roles/iam.serviceAccountUser` reach the other projects'
 surfaces. The comparison is in `docs/security-architecture-review-2026-12-13.md`.
 
+### 2.0 A repository is not the isolation unit
+
+One repository per application is a **product policy**, default off
+(`policy.allowSharedRepository`). Nothing about project isolation depends on it: two applications
+sharing a checkout still have separate projects, IAM, secrets, workers, disks and task histories. What
+they would share is source, which widens the blast radius of a repository-level compromise — a reason
+to default to one repository each, not a security boundary. `docs/repository-policy.md` has the full
+distinction, and a test asserts that enabling the policy still refuses a shared Firebase project.
+
 ### 2.1 What the platform enforces, and what it cannot
 
 | Rule | Enforced by | Status |
 |---|---|---|
 | One application per Firebase project | `application/registration.ts`, checked on register and on registry load | **implemented and tested** |
 | The platform's own project cannot be a managed application | same | **implemented and tested** |
-| A worker acts only for its bound application | signed token + operator binding, `worker/identity.ts` | **implemented and tested** |
+| A worker acts only for its bound application | signed token + operator binding (`worker/identity.ts`); Google identity tokens in `worker/gcp-identity.ts` | **implemented and tested** |
 | A worker cannot claim, mutate or read another application's task | `dispatch/dispatcher.ts` | **implemented and tested** |
 | Separate IAM, secrets, disk, network per application | Google Cloud configuration | **cloud-required — M3** |
 | A project cannot read another project's database | IAM in separate projects | **cloud-required — M3** |
@@ -341,3 +350,39 @@ ceiling over unpriced usage is refused rather than silently unenforced — see `
 
 A checkpoint is a projection plus the `seq` it covers. Recovery replays only the tail. It is a cache
 that can be deleted, and the test is equivalence: resume-from-checkpoint must equal full replay.
+
+### 10.6 The dashboard is hosted in the DAM project
+
+The M1 plan put the dashboard at `creativoatwork.com/devagentmanager`, which would require adding the
+DAM project's `authDomain` to the studio site's CSP — a change to `firebase.json`, which this phase
+forbids. It is hosted at `$DAM_PROJECT.web.app` instead (optionally `dam.<domain>` later, which is a
+DNS record rather than a Hosting configuration). The studio site is untouched, and the platform's
+authentication stays inside its own project.
+
+## 11. M3-A preparation
+
+No infrastructure exists. The specification is the deliverable:
+
+| Document | Contents |
+|---|---|
+| `docs/m3a-provisioning.md` | Step-by-step commands, IAM bindings, secrets, network, firewall priorities, monitoring, rollback, and a 27-item checklist |
+| `docs/m3a-acceptance-tests.md` | T1–T10, the real-cloud tests that must pass with recorded evidence before any agent execution |
+| `docs/worker-identity-m3.md` | The HMAC review and its replacement: Google identity tokens, verification order, migration without a flag day |
+| `docs/repository-policy.md` | Why the project rule is an invariant and the repository rule is policy |
+| `docs/model-integration.md` | Provider contracts, permissions, environment isolation, usage accounting, termination |
+| `docs/operations.md` | Inventory, cost, accounts, complete IAM list, secrets, deploy, rollback, revocation, monitoring |
+
+Two numbers from `docs/operations.md` that shape the decision to proceed: with one test application the
+estimate is ≈ $48/month, dominated by Cloud NAT rather than compute; with two (needed for the negative
+tests) it is ≈ $80/month.
+
+### 11.1 Review findings that changed code
+
+The M2 review found four defects, each fixed with a regression test:
+
+| Defect | Consequence | Fix |
+|---|---|---|
+| `run` did not re-read application state | A job claimed before a quarantine still executed — a quarantine that only affects the next claim is a delay, not a containment | Re-check registration, cloud project and status in `run` |
+| `claim` did not reconcile the authenticated cloud project with the record | A stale binding after a project migration would dispatch work with a mismatched context | `identity-binding-mismatch` denial |
+| Registration trusted the `StackProfile` type | A registry fed from an HTTP body could record a language no gate can run | `validateStack`, `invalid-stack` |
+| The executor killed only the direct child | A grandchild process survived a timeout, leaving an invisible CPU leak | Spawn `detached`, signal the process group; tested with a real grandchild |

@@ -18,8 +18,16 @@ platform/
   AGENTS.md              agent roles, permissions, model routing, independence rules
   SECURITY.md            threat model, secret handling, incident response
   ROADMAP.md             milestones and acceptance criteria
-  docs/security-architecture-review-2026-12-13.md
-                         GCP project topology: the finding, the options, the recommendation
+  docs/                   M3-A preparation and the M2 review
+    m3a-provisioning.md   exact commands, IAM, network, monitoring, 27-item checklist
+    m3a-acceptance-tests.md
+                          T1–T10: the real-cloud tests that gate agent execution
+    worker-identity-m3.md HMAC review and the Google identity-token replacement
+    repository-policy.md  project invariant vs. repository policy
+    model-integration.md  provider contracts, permissions, usage, termination
+    operations.md         inventory, cost, IAM list, secrets, deploy, rollback
+    security-architecture-review-2026-12-13.md
+                          why a shared Firebase project is not a boundary
   firestore.rules        denies every client read and write to the platform database
   src/domain/            pure: tasks, gates, policy, routing, stack detection
   src/application/       registration and the one-application-one-project invariant
@@ -34,15 +42,16 @@ platform/
   src/adapters/          logs, runtime, git, secrets, artifacts, integrations, file stores
   scripts/scan-secrets.mjs
                          the self-tested secret scan CI runs
-  tests/                 696 local tests (unit, integration, isolation, identity, dispatch)
+  tests/                 723 local tests (unit, integration, isolation, identity, dispatch)
   tests/integration/emulator/
                          12 tests against the Firestore emulator, run separately
 ```
 
-## Status — M2 complete, nothing deployed
+## Status — M2 reviewed, M3-A prepared, nothing deployed
 
-The orchestration engine exists and is tested. No cloud resource has been created and nothing has
-been deployed, because the projects it will run in do not exist yet.
+The orchestration engine exists and has been independently reviewed. Four defects were found and
+fixed, and worker identity has a production implementation. No cloud resource has been created and
+nothing has been deployed; `docs/m3a-provisioning.md` is the specification an operator executes.
 
 | Works | Does not work yet |
 |---|---|
@@ -52,7 +61,9 @@ been deployed, because the projects it will run in do not exist yet.
 | Containment: a cross-application job quarantines the offender and raises an alert | Real GitHub App installation tokens |
 | Agent routers and a real subprocess executor with timeouts and a wire contract | Real model CLIs wired to `opencode`, `codex`, `claude` |
 | Budgets: four scopes, integer micro-USD, configurable pricing, no invented prices | A dashboard at `/devagentmanager` |
-| Checkpoints, integration adapters, 696 tests, 12 emulator tests | CI has never actually run on GitHub |
+| Checkpoints, integration adapters, 723 tests, 12 emulator tests | CI has never actually run on GitHub |
+| Google identity-token verification for workers, tested against a real RSA key | Nothing is wired to it: no GCE worker exists |
+| A provisioning specification an operator can follow (27 checklist items) | Any provisioned resource |
 
 **The architecture is decided.** One managed application owns one Firebase project, DAM has its own,
 and the operator provisions both; the platform verifies rather than creates. The registry refuses a
@@ -65,7 +76,7 @@ status.
 ```bash
 cd platform
 npm install
-npm run verify        # typecheck + 696 tests: unit, local integration, isolation, identity, dispatch
+npm run verify        # typecheck + 723 tests: unit, local integration, isolation, identity, dispatch
 npm run test:emulator # 12 tests against the Firestore emulator (needs a JDK)
 npm run scan:secrets  # scans every tracked file under platform/
 npm run security      # secret scan + runtime dependency audit

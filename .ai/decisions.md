@@ -6,6 +6,63 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — M2 review: four defects fixed, identity replaced, repository rule becomes policy
+
+**Decision.** Independent review of M2 found four genuine defects and two documentation
+inconsistencies; all are fixed with regression tests. The HMAC worker token is replaced by Google
+identity token verification. The one-repository-per-application rule is reclassified from an
+unstated invariant to an explicit product policy, default off. M3-A is a provisioning specification
+only.
+
+**The defects, and why they mattered.**
+
+1. **A quarantine did not stop work already in flight.** `claim` checked application status; `run` did
+   not re-check. A job claimed a moment before an operator quarantined the application still executed.
+   A quarantine that only affects the next claim is a delay, not a containment. `run` now re-reads the
+   registration and refuses.
+2. **A stale binding could dispatch with the wrong cloud project.** `claim` trusted the application
+   record and the worker's authenticated cloud project independently. After a project migration — or a
+   hand-edited registry — work could be dispatched with a context that disagreed with the binding. Now
+   `identity-binding-mismatch`.
+3. **Registration trusted the `StackProfile` type.** A registry fed from an HTTP body could record a
+   language no gate command can run, and the first task would then suspend for a reason nobody could
+   act on. Now `validateStack` → `invalid-stack`.
+4. **The executor killed only the direct child.** An agent CLI that shells out leaves grandchildren; a
+   timeout killed the parent and orphaned the rest. An orphaned build watcher outlives the task, is
+   invisible to the attempt counter, and is exactly the kind of leak that makes an "idle" VM expensive.
+   The executor now spawns `detached` and signals the process group, with a test that spawns a real
+   grandchild and asserts it dies.
+
+The two documentation defects: `SECURITY.md` announced "four independent checks" and then listed five,
+and `PROJECT_ISOLATION.md` described a suspension reason (`workspace-scope-violation`) that M1 had
+already renamed.
+
+**Identity.** The HMAC token is a bearer credential: whoever holds the signing key mints a token for
+any worker, and nothing binds a token to a machine. The replacement verifies a Google-signed identity
+token — RS256 only (`none` and HS256 refused by name), signature against the key named by `kid`,
+issuer, audience, expiry with a maximum lifetime, and then the `sub` against the operator binding. The
+application comes **from the binding**, never from the token, so there is no application claim to
+spoof; a test asserts that one is ignored. Implemented and tested (`src/worker/gcp-identity.ts`,
+`tests/workload-identity.test.ts`, 17 tests against a locally generated RSA key). The HMAC path stays
+until M3-B migrates workers one at a time.
+
+**Repository policy.** One repository per application was enforced as though it were part of the
+project invariant. It is not: two applications sharing a checkout still have separate Firebase
+projects, IAM, secrets, workers and histories. What they share is source, which widens the blast
+radius of a repository compromise — a reason to default to one each, not a boundary. It is now
+`policy.allowSharedRepository`, default `false`, per registration. The project rule is unchanged and
+a test asserts it still refuses a shared project when the policy is on.
+
+**Provisioning is not granted, and not started.** `docs/m3a-provisioning.md` specifies every resource
+and IAM binding; nothing was created. The platform holds no `projectCreator`, no billing authority and
+no organization administration, and the plan keeps it that way.
+
+**Verification.** `cd platform && npm run verify` (typecheck + 723 tests), `npm run test:emulator`
+(12), `npm run scan:secrets` (every tracked file, no findings). Root `npm run build` still prints
+`prerender: injected 27,915 bytes`. Nothing provisioned, nothing deployed.
+
+---
+
 ## 2026-12-13 — One application, one Firebase project; the platform builds the orchestration engine
 
 **Decision.** Every managed application gets its own Firebase project, which is also its Google Cloud
@@ -46,7 +103,7 @@ document may describe cloud isolation as verified until it has been tested again
 independently provisioned projects and workers. A shared Firebase project between two applications is
 refused in code, so it cannot be reached by configuration drift.
 
-**Verification.** `cd platform && npm run verify` (typecheck + 696 tests), `npm run test:emulator`
+**Verification.** `cd platform && npm run verify` (typecheck + 723 tests), `npm run test:emulator`
 (12 tests), `npm run scan:secrets` (55 files, no findings; self-tested with a planted key). Root
 `npm run build` still prints `prerender: injected 27,915 bytes`. Nothing provisioned, nothing deployed.
 

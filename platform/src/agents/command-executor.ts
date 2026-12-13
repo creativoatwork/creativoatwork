@@ -191,6 +191,10 @@ export class CommandAgentExecutor implements AgentExecutor {
     return new Promise((resolve) => {
       const child = spawn(this.options.binary, [...args], {
         cwd: invocation.workspacePath,
+        // A new process group, so termination reaches grandchildren. An agent CLI that shells out
+        // must not leave orphaned processes behind when a timeout fires — a stray build watcher is
+        // a CPU leak that outlives the task and the attempt counter cannot see it.
+        detached: process.platform !== 'win32',
         env: {
           PATH: process.env.PATH ?? '/usr/bin:/bin',
           HOME: invocation.workspacePath,
@@ -213,16 +217,30 @@ export class CommandAgentExecutor implements AgentExecutor {
         resolve({ code, stdout, stderr, timedOut });
       };
 
+      const signalGroup = (signal: NodeJS.Signals): void => {
+        if (child.pid === undefined) return;
+        try {
+          if (process.platform === 'win32') {
+            child.kill(signal);
+          } else {
+            // Negative pid addresses the whole process group created by `detached`.
+            process.kill(-child.pid, signal);
+          }
+        } catch {
+          // The group may already be gone; the `close` event is the authority.
+        }
+      };
+
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGTERM');
-        // Give it a moment to exit, then make sure.
-        setTimeout(() => child.kill('SIGKILL'), 1_000);
+        signalGroup('SIGTERM');
+        // Give it a moment to exit, then make sure the whole group is gone.
+        setTimeout(() => signalGroup('SIGKILL'), 1_000);
       }, invocation.timeoutMs);
 
       const abort = (): void => {
         timedOut = true;
-        child.kill('SIGKILL');
+        signalGroup('SIGKILL');
       };
       signal.addEventListener('abort', abort, { once: true });
 

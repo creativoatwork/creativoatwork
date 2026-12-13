@@ -153,6 +153,83 @@ describe('one application, one Firebase project', () => {
   });
 });
 
+describe('the repository rule is policy, the project rule is not', () => {
+  const existing = (): ReturnType<typeof asRecord> =>
+    registerApplication(input({ id: 'alpha', cloudProjectId: 'alpha-app-prod' }), context()).ok
+      ? asRecord('alpha-app-prod')
+      : (() => {
+          throw new Error('setup failed');
+        })();
+
+  it('refuses a shared repository by default', () => {
+    const result = registerApplication(
+      input({
+        id: 'beta',
+        cloudProjectId: 'beta-app-prod',
+        repository: { owner: 'creativoatwork', name: 'alpha' },
+      }),
+      context({ existing: [existing()] }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('duplicate-repository');
+  });
+
+  it('permits a shared repository when the policy says so', () => {
+    const result = registerApplication(
+      input({
+        id: 'beta',
+        cloudProjectId: 'beta-app-prod',
+        repository: { owner: 'creativoatwork', name: 'alpha' },
+      }),
+      context({ existing: [existing()], policy: { allowSharedRepository: true } }),
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      // Sharing a repository does not blur the project: each application still names its own.
+      expect(String(result.application.cloudProjectId)).toBe('beta-app-prod');
+    }
+  });
+
+  it('still refuses a shared Firebase project when repositories may be shared', () => {
+    const result = registerApplication(
+      input({
+        id: 'beta',
+        cloudProjectId: 'alpha-app-prod',
+        repository: { owner: 'creativoatwork', name: 'alpha' },
+      }),
+      context({ existing: [existing()], policy: { allowSharedRepository: true } }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('duplicate-cloud-project');
+  });
+});
+
+describe('the stack recorded at registration', () => {
+  it('refuses a stack profile with an unknown language', () => {
+    const result = registerApplication(
+      input({ stack: { ...STACK, language: 'elvish' as never } }),
+      context(),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('invalid-stack');
+  });
+
+  it('refuses an unknown test runner', () => {
+    const result = registerApplication(
+      input({ stack: { ...STACK, testRunners: ['vitest', 'mocha' as never] } }),
+      context(),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('invalid-stack');
+  });
+
+  it('refuses a stack that is not an object at all', () => {
+    const result = registerApplication(input({ stack: null as never }), context());
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('invalid-stack');
+  });
+});
+
 describe('the registry is the only door', () => {
   it('refuses the duplicate through the registry, not only the pure function', async () => {
     const registry = new InMemoryApplicationRegistry({

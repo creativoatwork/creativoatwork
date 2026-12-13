@@ -72,6 +72,57 @@ export const ISOLATION_CHECKS: readonly IsolationCheck[] = [
     evidence: 'tests/worker-identity.test.ts',
   },
   {
+    id: 'identity-gcp-token-forgery',
+    category: 'identity',
+    status: 'enforced-local',
+    spec:
+      'Present a Google identity token with alg none, an HS256 signature, a tampered payload or an unknown key id.',
+    evidence: 'tests/workload-identity.test.ts',
+  },
+  {
+    id: 'identity-gcp-wrong-audience',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: "Present a validly signed identity token minted for another audience or another issuer.",
+    evidence: 'tests/workload-identity.test.ts',
+  },
+  {
+    id: 'identity-gcp-unbound-workload',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: 'Present a valid identity token for a workload the operator never authorized.',
+    evidence: 'tests/workload-identity.test.ts',
+  },
+  {
+    id: 'identity-gcp-application-claim-ignored',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: "Present a token carrying an application claim, to see whether the verifier trusts it.",
+    evidence: 'tests/workload-identity.test.ts',
+  },
+  {
+    id: 'identity-expired-token',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: 'Present an expired identity token, or one issued in the future, or with an absurd lifetime.',
+    evidence: 'tests/workload-identity.test.ts',
+  },
+  {
+    id: 'dispatch-quarantine-mid-flight',
+    category: 'identity',
+    status: 'enforced-local',
+    spec: 'Quarantine an application between a worker claiming a job and running it.',
+    evidence: 'tests/dispatch.test.ts',
+  },
+  {
+    id: 'dispatch-stale-binding',
+    category: 'identity',
+    status: 'enforced-local',
+    spec:
+      "Present a worker whose authenticated cloud project disagrees with the application record it is bound to.",
+    evidence: 'tests/dispatch.test.ts',
+  },
+  {
     id: 'dispatch-cross-application-job',
     category: 'identity',
     status: 'enforced-local',
@@ -259,6 +310,13 @@ export const ISOLATION_CHECKS: readonly IsolationCheck[] = [
     evidence: 'tests/integration/local-loop.test.ts',
   },
   {
+    id: 'proc-grandchild-termination',
+    category: 'processes',
+    status: 'enforced-local',
+    spec: 'Spawn a grandchild process from an agent invocation and let the timeout fire; the grandchild must die.',
+    evidence: 'tests/agents.test.ts',
+  },
+  {
     id: 'proc-os-user-separation',
     category: 'processes',
     status: 'cloud-required',
@@ -272,6 +330,15 @@ export const ISOLATION_CHECKS: readonly IsolationCheck[] = [
     status: 'partial-local',
     spec: 'A sandbox declares egress to a host the platform allowlist does not name.',
     evidence: 'tests/engine.test.ts',
+  },
+  {
+    id: 'identity-live-token-residual-window',
+    category: 'identity',
+    status: 'cloud-required',
+    spec:
+      'Use a captured, still-valid worker token after the worker is stopped, until its expiry.',
+    evidence: 'none — needs a real GCE metadata token and a provisioned VM',
+    milestone: 'M3-B',
   },
   {
     id: 'net-vm-to-vm',

@@ -9,7 +9,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   DispatchError,
+  cloudProjectId,
   projectId,
+  taskId,
   type ApplicationRecord,
   type SecurityAlert,
 } from '../src/index.ts';
@@ -151,6 +153,18 @@ describe('a worker cannot touch another application’s task', () => {
     ).rejects.toBeInstanceOf(DispatchError);
   });
 
+  it('refuses an unknown task id as a denial, not an exception', async () => {
+    const { harness, alpha } = await platform();
+    const worker = await harness.workerFor(alpha);
+
+    const failure = await harness.dispatcher
+      .heartbeat(worker.worker, taskId('task_does_not_exist'), 60_000)
+      .catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(DispatchError);
+    expect((failure as DispatchError).code).toBe('task-not-found');
+  });
+
   it('refuses a release on a foreign task', async () => {
     const { harness, alpha, beta } = await platform();
     const task = await harness.createTask(alpha);
@@ -221,6 +235,39 @@ describe('a worker cannot touch another application’s task', () => {
 
     const betaTasks = harness.engine.tasksFor(beta.id);
     expect(betaTasks.map((task) => String(task.id))).not.toContain(String(alphaTask.id));
+  });
+});
+
+describe('defence against a stale or inconsistent binding', () => {
+  it('refuses a job claimed before the application was quarantined', async () => {
+    const { harness, alpha } = await platform();
+    const task = await harness.createTask(alpha);
+    const worker = await harness.workerFor(alpha);
+
+    const claim = await harness.dispatcher.claim(worker.worker, { requestId: 'r1' });
+    if (claim.kind !== 'claimed') throw new Error('expected a job');
+
+    // Quarantine lands between the claim and the run, as it would when an operator reacts to an
+    // incident while a worker is mid-loop.
+    await harness.applications.transition(alpha.id, 'quarantine');
+
+    const outcome = await harness.dispatcher.run(worker.worker, claim.job.jobId);
+    expect(outcome.kind).toBe('failed');
+    // The task must not have moved: a quarantine that only affects the next claim is not a
+    // quarantine, it is a delay.
+    expect(harness.engine.get(task.id).state).toBe('pending');
+  });
+
+  it('refuses a worker whose cloud project disagrees with the application record', async () => {
+    const { harness, alpha } = await platform();
+    const worker = await harness.workerFor(alpha);
+
+    // A binding left over from before a project migration, or edited by hand.
+    const stale = { ...worker.worker, cloudProjectId: cloudProjectId('gamma-app-prod') };
+    const claim = await harness.dispatcher.claim(stale, { requestId: 'r1' });
+
+    expect(claim.kind).toBe('denied');
+    if (claim.kind === 'denied') expect(claim.code).toBe('identity-binding-mismatch');
   });
 });
 

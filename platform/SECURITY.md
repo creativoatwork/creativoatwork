@@ -76,7 +76,7 @@ the platform uses attached service accounts on Cloud Run and GCE rather than key
 
 ## 4. Authorization
 
-Four independent checks, and a request must pass all four:
+Five independent checks, and a request must pass all five:
 
 1. **Authentication** — Firebase ID token verified server-side against Google's keys, or an OIDC
    token from the scheduler, or a service-account token from a worker.
@@ -87,9 +87,11 @@ Four independent checks, and a request must pass all four:
    invoked. It compares the runtime's claim against configuration the runtime does not control: the
    project's root, whether the workspace is writable, and the egress allowlist. A violation suspends
    the task and records `security.denied`; the agent never runs.
-5. **Worker identity** — `WorkerAuthenticator` reconciles a signed token with an operator binding.
-   The project a worker acts for is derived from that pair, never from a request body, and the
-   dispatch surface has no parameter in which to name another application.
+5. **Worker identity** — a signed token reconciled with an operator binding. The project a worker
+   acts for is derived from that pair, never from a request body, and the dispatch surface has no
+   parameter in which to name another application. Two authenticators implement it: HMAC for local
+   operation, and Google-signed identity tokens for the cloud, where the `sub` must match a binding
+   and the audience must be this control plane. See `docs/worker-identity-m3.md`.
 
 Which of these is strongest depends on which one is hardest to lie to. The first three take values
 from the caller; the fourth compares the caller's claim against the operator's configuration; the
@@ -174,13 +176,14 @@ decided to print.
   trigger in `ROADMAP.md`.
 - **Model output is not trustworthy.** Every decision the platform makes is from a gate result, not
   from prose. A model cannot mark work complete by asserting it.
-- **This platform has not been penetration-tested.** It has 696 local tests plus 12 emulator tests,
+- **This platform has not been penetration-tested.** It has 723 local tests plus 12 emulator tests,
   including a 441-case isolation matrix and a set of identity and dispatch negatives, and zero hours
   of adversarial testing against a running system. A test that the dispatcher refuses a foreign task
   is not the same as a firewall that drops a packet, and the documents distinguish the two.
-- **The worker token is a shared-secret HMAC**, appropriate for a single platform controlling its own
-  workers and weaker than an instance identity token. M3 replaces it with GCE instance identity and
-  IAM; the contract does not change.
+- **The HMAC worker token is still the default in code.** Google identity token verification is
+  implemented and tested (17 tests, a real RSA key pair, `alg: none` and HS256 confusion refused), but
+  nothing is wired to it because no GCE worker exists. Until M3-B, a leaked signing key mints tokens
+  for any worker; the operator binding still refuses the ones naming another application.
 - **Budgets cannot bound a provider that reports no usage.** A cost ceiling over unreported usage is
   refused rather than silently unenforced, which means the practical control for CLI agents is the
   duration ceiling, not the cost ceiling.

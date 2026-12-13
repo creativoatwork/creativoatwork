@@ -29,6 +29,12 @@ export interface WorkerBinding {
   readonly cloudProjectId: CloudProjectId;
   readonly authorizedBy: string;
   readonly authorizedAt: string;
+  /**
+   * The worker's stable external identity: on GCE, the service account's unique id, which is the
+   * `sub` of its identity token. The HMAC scheme keys on `workerId` instead, which is why this is
+   * optional rather than required.
+   */
+  readonly identityKey?: string;
 }
 
 export interface WorkerClaim {
@@ -67,6 +73,8 @@ export class WorkerAuthError extends Error {
 export interface WorkerRegistry {
   authorize(binding: WorkerBinding): Promise<void>;
   bindingFor(workerId: WorkerId): Promise<WorkerBinding | null>;
+  /** Lookup by the external identity the workload presents. Used by the GCP authenticator. */
+  bindingByIdentityKey(identityKey: string): Promise<WorkerBinding | null>;
   list(): Promise<readonly WorkerBinding[]>;
 }
 
@@ -88,6 +96,13 @@ export class InMemoryWorkerRegistry implements WorkerRegistry {
 
   async bindingFor(workerId: WorkerId): Promise<WorkerBinding | null> {
     return this.bindings.get(String(workerId)) ?? null;
+  }
+
+  async bindingByIdentityKey(identityKey: string): Promise<WorkerBinding | null> {
+    for (const binding of this.bindings.values()) {
+      if ((binding.identityKey ?? String(binding.workerId)) === identityKey) return binding;
+    }
+    return null;
   }
 
   async list(): Promise<readonly WorkerBinding[]> {

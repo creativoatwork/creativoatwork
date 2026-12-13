@@ -47,13 +47,15 @@ export class FileUsageLedger implements UsageLedger {
 
   async record(usage: UsageRecord): Promise<void> {
     await this.ensureLoaded();
-    await this.memory.record(usage);
     const run = this.tail.then(async () => {
       await mkdir(dirname(this.path), { recursive: true });
       await appendFile(this.path, `${JSON.stringify(usage)}\n`, 'utf8');
     });
     this.tail = run.catch(() => undefined);
+    // Disk first, memory second: a failed write must not leave a row in memory that no file
+    // contains, because totals computed from memory would then exceed anything recoverable.
     await run;
+    await this.memory.record(usage);
   }
 
   async totals(scope: UsageScope): Promise<UsageTotals> {

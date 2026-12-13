@@ -92,7 +92,7 @@ Delivered:
 **Acceptance (met, by running it):**
 
 ```
-cd platform && npm run verify         # typecheck + 696 tests
+cd platform && npm run verify         # typecheck + 723 tests
 cd platform && npm run test:emulator  # 12 tests against the Firestore emulator
 cd platform && npm run scan:secrets   # 55 tracked files, no findings
 npm run build                         # root: prerender: injected 27,915 bytes
@@ -102,39 +102,51 @@ npm run build                         # root: prerender: injected 27,915 bytes
 wrapping it in an HTTP surface with Firebase token verification is M3, because the token issuer does
 not exist until the DAM project does. The dashboard is M5. Nothing is provisioned.
 
-## M3 — Isolated execution
+## M3-A — Cloud security foundation ✅ (specification only)
 
-Before anything else here: **the operator creates the DAM project and the first managed application's
-project.** The platform cannot create projects and holds no permission to try — see
-`ARCHITECTURE.md` §10.3 for the verification-not-provisioning mechanism.
+The deliverable is a specification precise enough that an operator can execute it without design
+decisions. **No resource was created.**
 
+- `docs/m3a-provisioning.md` — commands for the DAM project and two test-application projects:
+  Firestore, Auth, service accounts, exact IAM bindings, secrets, VPC with no public address, firewall
+  priorities that actually deny egress, monitoring, rollback, and a 27-item checklist.
+- `docs/m3a-acceptance-tests.md` — T1–T10: authorized dispatch, unauthorized claim, cross-project
+  Firestore/Secret Manager/storage/network/SA-impersonation, revoked identity, expired identity,
+  terminated worker. Each with the exact command and an evidence field to fill in.
+- `docs/worker-identity-m3.md` — the HMAC review and its replacement, implemented and tested.
+- `docs/repository-policy.md` — the project invariant distinguished from the repository policy.
+- `docs/model-integration.md` and `docs/operations.md` — provider contracts, inventory, cost, IAM list,
+  secrets, deploy/rollback, monitoring, revocation.
+
+**Acceptance (met, by running it):**
+
+```
+cd platform && npm run verify         # typecheck + 723 tests
+cd platform && npm run test:emulator  # 12 tests
+cd platform && npm run scan:secrets   # every tracked file, no findings
+```
+
+**Not met, and not claimable:** the checklist is unticked. Every isolation check that needs a real
+project remains `cloud-required` in the manifest.
+
+## M3-B — Provisioning and isolated execution
+
+Blocked on the operator completing `docs/m3a-provisioning.md` F1–F27 and approving ≈ $48–80/month.
 Then:
 
-- The HTTP control-plane handler: `/internal/claim`, `/internal/run`, `/internal/heartbeat`,
-  `/internal/gates`, `/v1/*`, with Firebase ID token verification for operators and worker-token
-  verification for workers.
-- VPC, subnet, Cloud NAT with an egress allowlist, firewall rules: deny all intra-VPC, allow the
-  control plane on one port.
-- Worker image: OS user per application, supervisor, `opencode`, `codex` and `claude`, pinned.
-- Instance template and on-demand lifecycle: create on first task, stop after idle, delete on
-  `archive`.
-- `ComputeEngineRuntime` implementing `RuntimeProvider`, keeping the workspace scope check on the way
-  out.
-- `SecretManagerBroker` with `inject()` only; per-application secret bindings.
-- GitHub App installation tokens, one repository each, injected through an expiring credential helper.
-- Replace the HMAC worker token with GCE instance identity, keeping the same contract.
+- The HTTP control-plane handler over the M2 dispatcher: `/internal/claim`, `/internal/run`,
+  `/internal/heartbeat`, `/internal/gates`, `/internal/repositories/token`, `/v1/*`.
+- Worker identity switched to Google identity tokens; the HMAC path removed after the migration window.
+- The worker image: OS user per application, `dam-agent-<provider>` shims, pinned provider CLIs.
+- `ComputeEngineRuntime` implementing `RuntimeProvider`, keeping the workspace scope check.
+- `SecretManagerBroker` with `inject()` only.
+- GitHub App installation tokens minted by the control plane, delivered over the authenticated channel,
+  never in a job.
+- A second test application, because cross-project isolation cannot be demonstrated against one.
 
-**Acceptance — the cloud-required rows of `PROJECT_ISOLATION.md` §5, all of them:**
-
-- Worker A's service account reading B's secret → `PERMISSION_DENIED`.
-- Worker A's service account reading any Firestore document → `PERMISSION_DENIED`.
-- From A's VM, connections to B's internal address → refused.
-- From A's VM, egress to a non-allowlisted host → blocked.
-- A's installation token against B's repository → refused by GitHub.
-- A prompt-injected instruction to read another application's tree → no such path exists.
-- A task completes on a real VM with a real `opencode` implementer, and the diff is pushed to
-  `dam/<task>` only.
-
+**Acceptance — `docs/m3a-acceptance-tests.md` T1–T10, all passing with recorded evidence.** No agent
+execution is authorized before that. "Provisioned" is not "isolated"; only the tests make that claim,
+and only when their output is pasted into the document.
 
 **Not in scope.** Production deploys. Staging only, and only with an approval record.
 
@@ -145,6 +157,7 @@ Then:
 - `isolation` gate: the M3 adversarial suite, run per project, producing evidence rather than a claim.
 - Artifact storage: one bucket per project, write-only for the worker, read through the control plane.
 - Per-project spend surfaced in the dashboard from the M2 usage ledger.
+- The `security` gate wired to deterministic scanners, not only to a model's opinion.
 
 **Acceptance.** A deliberately broken change (a failing test, then a leaked-looking secret, then a
 same-vendor review attempt) is caught at the right gate with the right reason; each of the three
@@ -154,10 +167,13 @@ names what it checked.
 **Deliberately deferred.** Automatic dependency upgrades to managed projects. That is a different
 product decision, not a gate.
 
-## M5 — Dashboard at `/devagentmanager`
+## M5 — Dashboard, hosted in the DAM project
 
 - Third Vite entry in this repository, `devagentmanager.html` → `src/devagentmanager/main.tsx`,
   never prerendered, following the `/admindash` pattern.
+- Deployed to the DAM project's own Hosting (`$DAM_PROJECT.web.app`), *not* the studio site: the
+  site's CSP and `firebase.json` stay untouched, and the platform's Firebase Auth stays in its own
+  project. A future `dam.<domain>` is a DNS record, not a Hosting change.
 - `firebase.json`: rewrite before the catch-all, `noindex`, `no-store`, `frame-ancestors 'none'`, CSP
   whose `connect-src` includes the control-plane origin — and **nothing else added speculatively**.
 - Views: projects, milestones, task board, task detail with every gate result and its evidence,
@@ -220,14 +236,14 @@ Recorded here so a future decision is made on evidence rather than on preference
 | Stack discovery instead of assumptions | `src/domain/stack.ts`, M2 |
 | Assessment and roadmap generation | M2 (architect role) |
 | Milestones and independently executable tasks | M2, `src/domain/task.ts` |
-| OpenCode + DeepSeek as implementer | M3 |
-| Claude for architecture and verification | `src/domain/router.ts`, M4 |
-| Codex adversarial review | `src/domain/router.ts`, M4 |
+| OpenCode + DeepSeek as implementer | M3-B |
+| Claude for architecture and verification | `src/domain/router.ts`, M3-B |
+| Codex adversarial review | `src/domain/router.ts`, M3-B |
 | Automated tests and security checks | M4 |
 | Corrective loop until criteria met | `src/orchestrator/engine.ts`, M4 |
 | Recovery from interruption | `src/orchestrator/replay.ts`, M1 |
 | Concurrent projects | M3, M7 |
 | Web dashboard | M5 |
-| Complete project isolation | `PROJECT_ISOLATION.md`, M3 |
+| Complete project isolation | `PROJECT_ISOLATION.md`, M3-B |
 | Production actions behind authorization | `src/domain/policy.ts`, M4 |
 | Unattended operation | M7 |

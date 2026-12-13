@@ -43,7 +43,9 @@ export type DispatchDenyCode =
   | 'budget-exhausted'
   | 'task-not-found'
   | 'task-not-in-application'
-  | 'lease-held-elsewhere';
+  | 'lease-held-elsewhere'
+  /** The worker's authenticated cloud project disagrees with the application record. */
+  | 'identity-binding-mismatch';
 
 export type ClaimOutcome =
   | { readonly kind: 'claimed'; readonly job: ExecutionJob; readonly duplicate: boolean }

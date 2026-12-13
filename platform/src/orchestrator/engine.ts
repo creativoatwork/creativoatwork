@@ -270,18 +270,18 @@ export class Orchestrator {
   async heartbeat(id: TaskId, workerId: WorkerId, ttlMs: number): Promise<Task> {
     const task = this.require(id);
     const now = this.deps.clock.now();
+    // `renewLease` throws when this worker does not hold the lease, so `lease` is never null here.
     const renewed = renewLease(task, { workerId, at: now, ttlMs });
+    if (renewed.lease === null) {
+      throw new DomainError('LEASE_NOT_HELD', `Task ${String(id)} lost its lease during renewal.`);
+    }
     await this.append({
       type: 'lease.renewed',
       at: now,
       projectId: task.projectId,
       taskId: task.id,
       workerId,
-      lease: renewed.lease ?? {
-        workerId,
-        acquiredAt: now,
-        expiresAt: new Date(Date.parse(now) + ttlMs).toISOString(),
-      },
+      lease: renewed.lease,
     });
     return this.require(id);
   }
