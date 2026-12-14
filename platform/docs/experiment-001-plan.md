@@ -88,6 +88,11 @@ Granted on `$EXP_PROJECT` for the duration, and only there:
 | `roles/storage.objectUser` | **checkpoint bucket only** | Create, read, list, delete checkpoints — rotation needs delete |
 | `roles/storage.objectCreator` | **evidence bucket only** | Append evidence; **no read, no list, no delete** |
 
+These bindings belong to the **VM service account**, which both the supervisor and the agent resolve to
+through the metadata server. The agent's *effective* access is zero only because the metadata block stops
+it obtaining a token — that block is the separation, not IAM. See
+`docs/experiment-001-preflight-audit.md` §2.4.
+
 Two corrections from review. `roles/monitoring.metricWriter` was removed: the uptime metric this
 experiment reads is collected by the platform, not published by the guest. And a single bucket with
 `objectAdmin` was split into two, because it let the worker delete the evidence it was being measured
@@ -217,6 +222,19 @@ gcloud compute instances create dam-exp-vm --project=$EXP_PROJECT --zone=$ZONE \
   --tags=dam-exp-worker
 ```
 
+**Before creating the VM**, strip the default service account's editor binding and assert the VM uses the
+dedicated account — otherwise the bucket bindings are decorative
+(`docs/experiment-001-preflight-audit.md` §2.3):
+
+```bash
+gcloud projects get-iam-policy $EXP_PROJECT \
+  --flatten='bindings[].members' \
+  --filter='bindings.members:<project-number>-compute@developer.gserviceaccount.com' \
+  --format='value(bindings.role)'          # roles/editor must be removed if present
+gcloud compute instances describe dam-exp-vm --zone=$ZONE --project=$EXP_PROJECT \
+  --format='value(serviceAccounts[0].email)'   # must be dam-exp-worker@...
+```
+
 **Billing starts here**: two disks exist. 20 minutes ≈ $0.002. This stage proves the idle cost is real
 before anything runs.
 
@@ -291,6 +309,11 @@ sudo -u dam-agent bash -lc '
 Proves: egress to the registry works, `npm install` works as the agent uid, the workspace is writable,
 and the commit gives the checkpoint step something to preserve.
 
+**The agent does not upload anything.** It writes observations to a local directory; the supervisor
+(root) uploads them through `checkEvidenceWrite` and `evidenceObjectName`. A limit enforced inside the
+untrusted process is a suggestion, and a worker with a storage identity can bypass every count by calling
+the API directly (`docs/experiment-001-preflight-audit.md` §3.4).
+
 ### S5 — Checkpoint (10 min, ≤ $0.01)
 
 ```bash
@@ -303,9 +326,10 @@ gcloud storage cp /srv/dam-checkpoint.sha \
 gcloud storage cat gs://dam-exp-ckpt-$EXP_PROJECT/checkpoints/run-001/checkpoint.sha \
   --project=$EXP_PROJECT   # must print the same SHA
 
-# Evidence: append-only. --if-generation-match=0 makes an existing object an error rather than an overwrite.
-gcloud storage cp /srv/dam-checkpoint.sha \
-  gs://dam-exp-evidence-$EXP_PROJECT/run-001/checkpoint.sha \
+# Evidence: uploaded by the SUPERVISOR, not the agent, with a unique name and a precondition.
+# The condition guards our own bugs; retention is what stops an adversary replacing the object.
+NAME="evidence/alpha/worker-alpha-1/task_0001/a1/000001/checkpoint/$(openssl rand -hex 8)"
+gcloud storage cp /srv/dam-checkpoint.sha "gs://dam-exp-evidence-$EXP_PROJECT/$NAME" \
   --if-generation-match=0 --project=$EXP_PROJECT
 ```
 

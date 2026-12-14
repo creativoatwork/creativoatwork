@@ -94,7 +94,7 @@ design was rejected because a Firestore database is not an IAM boundary —
 `platform/docs/security-architecture-review-2026-12-13.md` records why, and
 `platform/ARCHITECTURE.md` §2 records the rule.
 
-**Verification.** `cd platform && npm run verify` — typecheck plus 856 tests (unit, local integration,
+**Verification.** `cd platform && npm run verify` — typecheck plus 872 tests (unit, local integration,
 isolation, identity, dispatch, budgets, checkpoints, integrations), including a 441-case
 cross-project denial matrix. `npm run test:emulator` adds 12 tests against the Firestore emulator and
 needs a JDK. `npm run scan:secrets` scans every tracked file. The root `npm run build` still prints

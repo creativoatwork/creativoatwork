@@ -16,6 +16,13 @@ M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned
 - **Cloud NAT's cost for a stopped VM is undocumented.** Rather than guess, the gateway becomes part of
   the VM lifecycle (created on start, deleted on stop). That must be proven reliable in M3-B2; the
   fallback is ≈ $4.5/month per idle application.
+- **The default Compute Engine service account has `roles/editor`**, which includes storage object CRUD
+  on every bucket in the project. If the experiment's VM uses it — or if it is left with editor — the
+  checkpoint and evidence bindings prove nothing. Strip the binding before creating the VM and assert
+  `serviceAccounts[0].email`. The same trap exists in production.
+- **The supervisor and the worker share one cloud identity.** The separation is uid + the metadata block,
+  not IAM. If the block fails, the agent inherits checkpoint CRUD and evidence append. That is why the
+  mutation test is a precondition rather than a checklist item.
 - **Checkpoint isolation is single-tenancy, not ownership.** `roles/storage.objectUser` is object-wide,
   so one worker can delete another's checkpoints. Today there is exactly one binding per bucket; the
   boundary is arithmetic, not IAM. When a second worker per application becomes possible, the binding

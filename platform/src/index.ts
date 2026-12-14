@@ -341,6 +341,19 @@ export {
 } from './reliability/checkpoint-envelope.ts';
 
 export {
+  DEFAULT_EVIDENCE_LIMITS,
+  checkEvidenceWrite,
+  evidenceObjectName,
+  isUniqueEvidenceName,
+  type EvidenceDecision,
+  type EvidenceDenial,
+  type EvidenceLimits,
+  type EvidenceNameInput,
+  type EvidenceUsage,
+  type EvidenceWriteCheck,
+} from './reliability/evidence-budget.ts';
+
+export {
   appendEvidence,
   verifyEvidenceChain,
   type ChainBreak,

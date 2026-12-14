@@ -6,6 +6,45 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — Effective access is not a bucket binding; the supervisor uploads evidence
+
+**Decision.** Four corrections before Experiment 001: strip `roles/editor` from the default Compute Engine
+service account and assert the VM uses the dedicated one; stop having the agent upload evidence, so the
+supervisor enforces the write budgets; treat the metadata block as the load-bearing separation between
+agent and VM identity; and add a bucket-growth alert alongside the byte caps.
+
+**The high-severity find.** Enabling the Compute API creates a default service account that usually holds
+`roles/editor`, and editor includes `storage.objects.*` on every bucket in the project. So the claim
+"exactly one principal can modify checkpoints" was false as long as that account existed with editor — and
+if the VM were ever created without `--service-account`, the guest itself would run as a project editor.
+Bucket-level bindings are one of five things that decide access; the other four are project IAM, group
+membership, impersonation grants, and the absence of `allUsers`.
+
+**The design consequence.** The supervisor and the worker share one service account, because a VM has one.
+The separation is not IAM at all: it is the uid boundary plus the `iptables` block on the metadata server.
+That makes the mutation test — remove the rule, the agent must then succeed, restore it, it must fail — a
+precondition rather than a nice-to-have, and the documents now say so.
+
+**Evidence abuse.** Append-only is not abuse-proof: a principal with `storage.objects.create` can add
+objects until the bucket, the bill or the listing is the problem. Limits are therefore enforced by the
+uploader, not the writer, and the procedure changed so the **agent never uploads**: it writes observations
+locally, root uploads through `checkEvidenceWrite` and `evidenceObjectName`. A limit a compromised process
+enforces for itself is theatre; the only real one is a limit it has no path to reach.
+
+**Names and versioning, stated precisely.** Unique per-write names stop *accidental* replacement by our own
+code. Versioning makes a *deliberate* replacement visible as a second generation. Retention is what
+prevents deletion and replacement, and only inside its window. None of the three is immutability on its
+own, and the document now separates them rather than implying one does the work of all.
+
+**What the supervisor cannot do, kept deliberately.** It cannot revoke IAM. Bindings are an operator
+action, requiring an elevation (`iam.serviceAccountAdmin`) that is not in the six roles. A supervisor that
+could rewrite IAM would be a bigger target than the sandbox it supervises.
+
+**Verification.** `npm run verify` → 27 files, 872 tests, including 16 for evidence budgets and naming.
+Nothing provisioned; A1–A15 all pending.
+
+---
+
 ## 2026-12-13 — Storage claims corrected: single-tenancy is not ownership
 
 **Decision.** Correct two claims in the Experiment 001 storage design that described boundaries the
