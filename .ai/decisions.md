@@ -6,6 +6,43 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — Storage claims corrected: single-tenancy is not ownership
+
+**Decision.** Correct two claims in the Experiment 001 storage design that described boundaries the
+configuration does not enforce, and add the mechanisms that do: checkpoint envelopes for attribution and
+tamper detection, evidence versioning for overwrite detection. Nothing provisioned.
+
+**Finding 1 — `objectUser` is object-wide.** The design said "the worker may delete its own checkpoints".
+`roles/storage.objectUser` grants CRUD on every object in the bucket, so that sentence was true only
+because there is exactly one worker. The corrected statement: *one application, one checkpoint bucket,
+one binding — the bucket is single-tenant by construction.* Single-tenancy is now an asserted
+precondition (`buckets get-iam-policy` at S3 and S10) rather than an assumption, and the upgrade path
+when a second worker appears is a managed folder or a name-prefix IAM condition, not a naming convention.
+
+**Finding 2 — `ifGenerationMatch=0` is not a control.** It is a precondition the client chooses. A
+compromised worker issues its own request without it and replaces the evidence. The previous design
+claimed create-only writes as a guarantee, which was wrong. Reversed the earlier "versioning off"
+decision: versioning off means a writer can replace evidence and leave nothing to compare against;
+versioning on means a replacement is a second generation the operator can see at export.
+
+**Why these two mattered.** Both were the same class of error — a permission or a flag described as
+enforcing something it does not — and both were in a document whose purpose is to be precise about
+exactly this.
+
+**What the controls can and cannot do, stated once.** The checkpoint envelope detects forgery,
+misattribution and replay; it cannot prevent deletion. The evidence chain detects a removed, altered or
+reordered record; it cannot detect truncation or full replacement without an external anchor. Both
+limitations are asserted in tests so a later reader cannot mistake detection for prevention.
+
+**Billing.** `roles/billing.user` is account-scoped and cannot be made project-scoped. It is avoidable
+only by having the billing-account owner perform the link; the fallback is a grant revoked before S2
+rather than after S10.
+
+**Verification.** `npm run verify` → 26 files, 856 tests, including 19 for checkpoint envelopes and
+evidence chains. A1–A15 remain unticked and provisioning remains unauthorized.
+
+---
+
 ## 2026-12-13 — Evidence must be undeletable by the worker being measured
 
 **Decision.** The experiment splits its storage in two: a checkpoint bucket the worker may delete from,

@@ -38,6 +38,8 @@ platform/
                           pre-authorization review: A1-A15 analysed, NAT orphan recovery, go/no-go
     experiment-001-final-spec.md
                           worker/operator IAM analysis, spending safeguards, consolidated spec
+    experiment-001-storage-audit.md
+                          checkpoint ownership, evidence overwrite, retention/cleanup, billing
     operations.md         inventory, cost, IAM list, secrets, deploy, rollback
     security-architecture-review-2026-12-13.md
                           why a shared Firebase project is not a boundary
@@ -59,7 +61,7 @@ platform/
   src/adapters/          logs, runtime, git, secrets, artifacts, integrations, file stores
   scripts/scan-secrets.mjs
                          the self-tested secret scan CI runs
-  tests/                 837 local tests (unit, integration, isolation, identity, dispatch)
+  tests/                 856 local tests (unit, integration, isolation, identity, dispatch)
   tests/integration/emulator/
                          12 tests against the Firestore emulator, run separately
 ```
@@ -78,7 +80,7 @@ nothing has been deployed; `docs/m3a-provisioning.md` is the specification an op
 | Containment: a cross-application job quarantines the offender and raises an alert | Real GitHub App installation tokens |
 | Agent routers and a real subprocess executor with timeouts and a wire contract | Real model CLIs wired to `opencode`, `codex`, `claude` |
 | Budgets: four scopes, integer micro-USD, configurable pricing, no invented prices | A dashboard at `/devagentmanager` |
-| Checkpoints, integration adapters, worker lifecycle, 837 tests | CI has never actually run on GitHub |
+| Checkpoints, integration adapters, worker lifecycle, 856 tests | CI has never actually run on GitHub |
 | Google identity-token verification for workers, tested against a real RSA key | Nothing is wired to it: no GCE worker exists |
 | A provisioning specification an operator can follow (27 checklist items) | Any provisioned resource |
 | Worker VM lifecycle: stopped by default, manual stop wins, safe shutdown, fleet limits | A real VM. The lifecycle is tested against a fake controller. |
@@ -95,7 +97,7 @@ status.
 ```bash
 cd platform
 npm install
-npm run verify        # typecheck + 837 tests: unit, integration, isolation, identity, dispatch, lifecycle
+npm run verify        # typecheck + 856 tests: unit, integration, isolation, identity, dispatch, lifecycle
 npm run test:emulator # 12 tests against the Firestore emulator (needs a JDK)
 npm run scan:secrets  # scans every tracked file under platform/
 npm run security      # secret scan + runtime dependency audit

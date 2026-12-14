@@ -330,6 +330,25 @@ export {
 } from './reliability/checkpoint.ts';
 
 export {
+  digestOf,
+  openCheckpoint,
+  sealCheckpoint,
+  type CheckpointBinding,
+  type CheckpointRejection,
+  type OpenExpectation,
+  type OpenResult,
+  type SealedCheckpoint,
+} from './reliability/checkpoint-envelope.ts';
+
+export {
+  appendEvidence,
+  verifyEvidenceChain,
+  type ChainBreak,
+  type ChainResult,
+  type EvidenceRecord,
+} from './reliability/evidence.ts';
+
+export {
   DEFAULT_RECONCILE_GRACE_MS,
   OWNERSHIP_LABELS,
   auditPlan,

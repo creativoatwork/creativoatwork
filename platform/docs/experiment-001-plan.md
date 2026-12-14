@@ -1,6 +1,8 @@
 # Experiment 001 — one application, one VM, measured
 
-**Status: prepared, not executed. Nothing in this document has been run.**
+**Status: prepared, not executed. Nothing in this document has been run.** Storage guarantees were
+corrected by `docs/experiment-001-storage-audit.md`; where this plan and that audit differ, the audit
+wins.
 **Awaiting §§14 operator approval.** The decision analysis behind A1–A15 — what each item enables, costs,
 risks and whether it is reversible — is in `docs/experiment-001-authorization.md`.
 
@@ -191,7 +193,10 @@ gcloud storage buckets add-iam-policy-binding gs://dam-exp-ckpt-$EXP_PROJECT \
 gcloud storage buckets create gs://dam-exp-evidence-$EXP_PROJECT --location=$REGION \
   --uniform-bucket-level-access --project=$EXP_PROJECT
 gcloud storage buckets update gs://dam-exp-evidence-$EXP_PROJECT --retention-period=1d \
-  --project=$EXP_PROJECT
+  --versioning --project=$EXP_PROJECT
+# Versioning is not optional: without it a compromised worker can replace evidence outright and leave
+# nothing to compare against. With it, a replacement shows up as a second generation.
+# See docs/experiment-001-storage-audit.md §2.2.
 gcloud storage buckets add-iam-policy-binding gs://dam-exp-evidence-$EXP_PROJECT \
   --member="serviceAccount:dam-exp-worker@$EXP_PROJECT.iam.gserviceaccount.com" \
   --role="roles/storage.objectCreator" --project=$EXP_PROJECT
@@ -240,6 +245,15 @@ gcloud compute firewall-rules create dam-exp-egress-deny --network=dam-exp-net \
 
 `$ALLOWLIST_CIDRS`: derive from `https://api.github.com/meta` (`git`), plus the npm registry and model
 API ranges. **Record the fetch date** — the list rots, and the acceptance plan asks for it.
+
+**Assert checkpoint single-tenancy** — the bucket is one worker's only because exactly one binding
+exists, so check it rather than assume it (audit §1.2):
+
+```bash
+gcloud storage buckets get-iam-policy gs://dam-exp-ckpt-$EXP_PROJECT --format=json \
+  | jq -r '.bindings[] | "\(.role) -> \(.members[])"'
+# expect exactly: roles/storage.objectUser -> serviceAccount:dam-exp-worker@...
+```
 
 SSH in and record the baseline:
 

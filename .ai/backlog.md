@@ -16,6 +16,14 @@ M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned
 - **Cloud NAT's cost for a stopped VM is undocumented.** Rather than guess, the gateway becomes part of
   the VM lifecycle (created on start, deleted on stop). That must be proven reliable in M3-B2; the
   fallback is ≈ $4.5/month per idle application.
+- **Checkpoint isolation is single-tenancy, not ownership.** `roles/storage.objectUser` is object-wide,
+  so one worker can delete another's checkpoints. Today there is exactly one binding per bucket; the
+  boundary is arithmetic, not IAM. When a second worker per application becomes possible, the binding
+  must move to a GCS managed folder or gain a name-prefix condition. Cross-application isolation is real
+  (separate buckets); cross-worker isolation is not.
+- **Evidence overwrite is detectable, not prevented.** `storage.objects.create` allows replacing an
+  existing object, and `ifGenerationMatch=0` is a client-chosen precondition an adversary ignores. The
+  mitigation is versioning plus retention, with generation counts checked at export.
 - **The evidence bucket's retention policy blocks the operator's own cleanup.** It is a 1-day policy
   precisely so it stops the worker, not the operator; cleanup clears it after copying evidence out. Both
   the plan and the final spec say so, because a cleanup that fails on its last step is how a project

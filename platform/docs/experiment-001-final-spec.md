@@ -1,6 +1,11 @@
 # Experiment 001 — final IAM and authorization review
 
-**Status: authorized in principle, not authorized to provision.** Nothing created, no API enabled, no IAM
+**Status: authorized in principle, not authorized to provision.**
+
+> **Partially superseded** by `docs/experiment-001-storage-audit.md`. That audit corrects §1.2 (the
+> evidence bucket needs versioning, and `objectCreator` does not prevent overwrite) and §2 (the billing
+> link should be performed by the billing-account owner rather than granted to the operator). Read the
+> audit first; where the two differ, the audit wins. Nothing created, no API enabled, no IAM
 changed, no charge incurred.
 
 This document resolves the last four items: worker IAM, operator IAM, spending safeguards, and one
