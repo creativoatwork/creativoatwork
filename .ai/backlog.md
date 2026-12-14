@@ -20,6 +20,14 @@ M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned
   on every bucket in the project. If the experiment's VM uses it — or if it is left with editor — the
   checkpoint and evidence bindings prove nothing. Strip the binding before creating the VM and assert
   `serviceAccounts[0].email`. The same trap exists in production.
+- **The supervisor does not yet assert its own attached identity.** The metadata guard checks the rules
+  and the probes; it does not compare the VM's service account against configuration. That check needs the
+  real metadata response shape, so it is recorded rather than guessed at (N1.3 in
+  `platform/docs/experiment-001-identity-boundary.md` §4).
+- **A shared VM identity is not a production boundary.** One service account per VM is a hard limit, and
+  no per-process credential scheme avoids it without reintroducing a metadata-reachable path. The
+  production direction is to move uploads off the VM to the control plane; until then, the metadata block
+  plus a harmless workload is the honest classification.
 - **The supervisor and the worker share one cloud identity.** The separation is uid + the metadata block,
   not IAM. If the block fails, the agent inherits checkpoint CRUD and evidence append. That is why the
   mutation test is a precondition rather than a checklist item.

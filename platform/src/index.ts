@@ -448,6 +448,20 @@ export {
 } from './worker/shutdown.ts';
 
 export {
+  MetadataNotGuardedError,
+  PROBE_COMMANDS,
+  REQUIRED_PROBES,
+  evaluateMetadataGuard,
+  requireMetadataGuard,
+  type FirewallRules,
+  type MetadataGuardDecision,
+  type MetadataGuardInput,
+  type MetadataGuardReason,
+  type MetadataProbe,
+  type MetadataProbeTarget,
+} from './worker/metadata-guard.ts';
+
+export {
   InMemoryLifecycleStore,
   WorkerSupervisor,
   type EnsureReason,

@@ -6,6 +6,42 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — The metadata block is the identity boundary, and it fails closed
+
+**Decision.** The metadata block becomes a **fail-closed readiness gate in code**, not a checklist item.
+The shared VM identity is explicitly classified as a temporary experimental boundary. The VM's service
+account is renamed `dam-exp-vm`, because `dam-exp-worker` implied the agent held it.
+
+**Why it needed to be code.** A Compute Engine VM has exactly one attached service account, so the
+supervisor and the agent are the same cloud principal. The only thing separating them is the `iptables`
+owner match plus the uid. A rule that is documented but not enforced at readiness is a rule that fails
+open the first time it is not applied — and the failure is silent, because everything else keeps working.
+
+`metadata-guard.ts` now refuses readiness on five conditions, in order: the supervisor's positive control
+fails; a required probe was never run; any path from the agent reaches metadata; the `OUTPUT` or `FORWARD`
+rule is absent; or the rules do not survive a reboot. Eighteen tests cover the decision, including a test
+that a *clean-looking probe with the rule missing is still refused* — the mutation case, because a pass
+without the rule is proving something else.
+
+**The classification, recorded so nobody upgrades it by accident.** Shared identity plus a metadata block
+is adequate for a harmless workload and is **not** a production-grade independent IAM boundary. Separate
+identities are not feasible within one VM: impersonation reintroduces the metadata path it was meant to
+remove, and a local credential broker is a new privileged component sitting exactly where the problem was.
+The production direction is to move evidence uploads off the VM to the control plane, which the agent
+cannot reach.
+
+**What Unix UID separation is, stated once.** It is file permissions. It does not isolate cloud identity: a
+process that can reach the metadata server acts as the VM's service account whatever uid it runs under.
+
+**A defect the tests found.** The first version of the supervisor called the guard without a `try`, so a
+guard that *threw* left the VM running and the worker stuck in `starting` — the exact silent-failure shape
+the guard exists to prevent. Now a thrown guard is a refusal, the VM is stopped and the worker marked
+failed.
+
+**Verification.** `npm run verify` → 28 files, 893 tests. Nothing provisioned; A1–A15 all pending.
+
+---
+
 ## 2026-12-13 — Effective access is not a bucket binding; the supervisor uploads evidence
 
 **Decision.** Four corrections before Experiment 001: strip `roles/editor` from the default Compute Engine

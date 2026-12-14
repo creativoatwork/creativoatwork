@@ -41,7 +41,7 @@ $EXP_PROJECT  (new, disposable)
 ├── VM dam-exp-vm   e2-standard-2, no external IP, created stopped
 │   ├── boot disk 10 GiB pd-balanced   (auto-delete with the VM)
 │   └── data disk 30 GiB pd-balanced   (auto-delete: NO — must be deleted explicitly)
-├── service account dam-exp-worker
+├── service account dam-exp-vm
 └── bucket dam-exp-ckpt-$EXP_PROJECT  (checkpoints, evidence)
 ```
 
@@ -61,7 +61,7 @@ The VM has **no address**. The only way in is IAP TCP forwarding, which is why t
 | VM | `dam-exp-vm` | `e2-standard-2` | no | delete VM |
 | Boot disk | `dam-exp-vm` | 10 GiB pd-balanced | **yes** | deleted with the VM |
 | Data disk | `dam-exp-data` | 30 GiB pd-balanced | **yes** | **not** auto-deleted |
-| Service account | `dam-exp-worker` | — | no | delete |
+| Service account | `dam-exp-vm` | — | no | delete |
 | Bucket | `dam-exp-ckpt-$EXP_PROJECT` | ~1 GiB | **yes** (object storage) | empty, then delete |
 | Logs | `_Default` | < 50 GiB | **yes**, retention 30 days | expiry |
 
@@ -76,11 +76,11 @@ Granted on `$EXP_PROJECT` for the duration, and only there:
 | `roles/compute.admin` | Create and delete the VM, disks, network, NAT |
 | `roles/iap.tunnelResourceAccessor` | SSH without a public address |
 | `roles/compute.osAdminLogin` | OS Login sudo on the VM |
-| `roles/iam.serviceAccountUser` | Attach `dam-exp-worker` to the VM |
+| `roles/iam.serviceAccountUser` | Attach `dam-exp-vm` to the VM |
 | `roles/storage.admin` | Checkpoint bucket |
 | `roles/serviceusage.serviceUsageAdmin` | Enable the APIs in §5 |
 
-### 4.2 Worker service account `dam-exp-worker`
+### 4.2 Worker service account `dam-exp-vm`
 
 | Role | Scope | Effect |
 |---|---|---|---|
@@ -181,7 +181,7 @@ gcloud billing projects link $EXP_PROJECT --billing-account=$BILLING
 gcloud services enable compute.googleapis.com oslogin.googleapis.com iap.googleapis.com \
   logging.googleapis.com monitoring.googleapis.com storage.googleapis.com --project=$EXP_PROJECT
 
-gcloud iam service-accounts create dam-exp-worker --project=$EXP_PROJECT
+gcloud iam service-accounts create dam-exp-vm --project=$EXP_PROJECT
 
 gcloud compute networks create dam-exp-net --subnet-mode=custom --project=$EXP_PROJECT
 gcloud compute networks subnets create dam-exp-subnet --network=dam-exp-net \
@@ -192,7 +192,7 @@ gcloud compute networks subnets create dam-exp-subnet --network=dam-exp-net \
 gcloud storage buckets create gs://dam-exp-ckpt-$EXP_PROJECT --location=$REGION \
   --uniform-bucket-level-access --project=$EXP_PROJECT
 gcloud storage buckets add-iam-policy-binding gs://dam-exp-ckpt-$EXP_PROJECT \
-  --member="serviceAccount:dam-exp-worker@$EXP_PROJECT.iam.gserviceaccount.com" \
+  --member="serviceAccount:dam-exp-vm@$EXP_PROJECT.iam.gserviceaccount.com" \
   --role="roles/storage.objectUser" --project=$EXP_PROJECT
 
 gcloud storage buckets create gs://dam-exp-evidence-$EXP_PROJECT --location=$REGION \
@@ -203,7 +203,7 @@ gcloud storage buckets update gs://dam-exp-evidence-$EXP_PROJECT --retention-per
 # nothing to compare against. With it, a replacement shows up as a second generation.
 # See docs/experiment-001-storage-audit.md §2.2.
 gcloud storage buckets add-iam-policy-binding gs://dam-exp-evidence-$EXP_PROJECT \
-  --member="serviceAccount:dam-exp-worker@$EXP_PROJECT.iam.gserviceaccount.com" \
+  --member="serviceAccount:dam-exp-vm@$EXP_PROJECT.iam.gserviceaccount.com" \
   --role="roles/storage.objectCreator" --project=$EXP_PROJECT
 
 gcloud compute routers create dam-exp-router --network=dam-exp-net --region=$REGION \
@@ -213,13 +213,13 @@ gcloud compute routers create dam-exp-router --network=dam-exp-net --region=$REG
 gcloud compute instances create dam-exp-vm --project=$EXP_PROJECT --zone=$ZONE \
   --machine-type=e2-standard-2 --network=dam-exp-net --subnet=dam-exp-subnet \
   --no-address --boot-disk-auto-delete \
-  --service-account=dam-exp-worker@$EXP_PROJECT.iam.gserviceaccount.com \
-  --scopes=https://www.googleapis.com/auth/cloud-platform \
+  --service-account=dam-exp-vm@$EXP_PROJECT.iam.gserviceaccount.com \
+  --scopes=https://www.googleapis.com/auth/devstorage.read_write,https://www.googleapis.com/auth/logging.write,https://www.googleapis.com/auth/monitoring.write \
   --boot-disk-size=10GB --boot-disk-type=pd-balanced \
   --create-disk=name=dam-exp-data,size=30GB,type=pd-balanced,auto-delete=no \
   --shielded-secure-boot --shielded-vtpm \
   --metadata=serial-port-enable=FALSE,block-project-ssh-keys=TRUE,enable-oslogin=TRUE \
-  --tags=dam-exp-worker
+  --tags=dam-exp-vm
 ```
 
 **Before creating the VM**, strip the default service account's editor binding and assert the VM uses the
@@ -232,7 +232,7 @@ gcloud projects get-iam-policy $EXP_PROJECT \
   --filter='bindings.members:<project-number>-compute@developer.gserviceaccount.com' \
   --format='value(bindings.role)'          # roles/editor must be removed if present
 gcloud compute instances describe dam-exp-vm --zone=$ZONE --project=$EXP_PROJECT \
-  --format='value(serviceAccounts[0].email)'   # must be dam-exp-worker@...
+  --format='value(serviceAccounts[0].email)'   # must be dam-exp-vm@...
 ```
 
 **Billing starts here**: two disks exist. 20 minutes ≈ $0.002. This stage proves the idle cost is real
@@ -244,7 +244,7 @@ before anything runs.
 # Ingress: IAP only, then deny everything else.
 gcloud compute firewall-rules create dam-exp-iap-ssh --network=dam-exp-net --direction=INGRESS \
   --action=ALLOW --rules=tcp:22 --source-ranges=35.235.240.0/20 --priority=100 \
-  --target-tags=dam-exp-worker --project=$EXP_PROJECT
+  --target-tags=dam-exp-vm --project=$EXP_PROJECT
 gcloud compute firewall-rules create dam-exp-ingress-deny --network=dam-exp-net \
   --direction=INGRESS --action=DENY --rules=all --source-ranges=0.0.0.0/0 \
   --priority=65534 --project=$EXP_PROJECT
@@ -270,7 +270,7 @@ exists, so check it rather than assume it (audit §1.2):
 ```bash
 gcloud storage buckets get-iam-policy gs://dam-exp-ckpt-$EXP_PROJECT --format=json \
   | jq -r '.bindings[] | "\(.role) -> \(.members[])"'
-# expect exactly: roles/storage.objectUser -> serviceAccount:dam-exp-worker@...
+# expect exactly: roles/storage.objectUser -> serviceAccount:dam-exp-vm@...
 ```
 
 SSH in and record the baseline:
@@ -290,8 +290,14 @@ gcloud compute routers nats create dam-exp-nat --router=dam-exp-router --region=
 gcloud compute instances start dam-exp-vm --zone=$ZONE --project=$EXP_PROJECT
 ```
 
-Then, on the VM, run the checks in `docs/m3b-security-acceptance.md` that are exercisable without gVisor
-(S1–S4 with the mutation, S6–S9, S13, S15–S19). Record each result.
+Then, on the VM, run the metadata guard and the checks in `docs/m3b-security-acceptance.md` that are
+exercisable without gVisor (S1–S4 with the mutation, S6–S9, S13, S15–S19). Record each result.
+
+The guard is a **readiness precondition**, not a formality: `src/worker/metadata-guard.ts` refuses to
+report a worker ready if any probe is missing, any path from the agent reaches the metadata server, the
+`OUTPUT` or `FORWARD` rule is absent, or the rules do not survive a reboot. The probe commands and the
+mutation tests are in `docs/experiment-001-identity-boundary.md` §3. **A guard that has not been mutated
+has not been proven** — run M1–M5.
 
 ### S4 — Harmless workload (15 min, ≤ $0.02)
 
@@ -488,7 +494,7 @@ gcloud compute firewall-rules delete dam-exp-iap-ssh dam-exp-ingress-deny \
 gcloud compute routers delete dam-exp-router --region=$REGION --project=$EXP_PROJECT --quiet
 gcloud compute networks subnets delete dam-exp-subnet --region=$REGION --project=$EXP_PROJECT --quiet
 gcloud compute networks delete dam-exp-net --project=$EXP_PROJECT --quiet
-gcloud iam service-accounts delete dam-exp-worker@$EXP_PROJECT.iam.gserviceaccount.com \
+gcloud iam service-accounts delete dam-exp-vm@$EXP_PROJECT.iam.gserviceaccount.com \
   --project=$EXP_PROJECT --quiet
 
 # 5. The last step, and the one that guarantees no lingering charge.

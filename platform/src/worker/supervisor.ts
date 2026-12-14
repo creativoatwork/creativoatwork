@@ -74,7 +74,8 @@ export type EnsureReason =
   | 'fleet-limit'
   | 'start-failed'
   | 'start-backoff'
-  | 'network-not-ready';
+  | 'network-not-ready'
+  | 'metadata-not-guarded';
 
 export type EnsureRunningResult =
   | { readonly ready: true; readonly startedNow: boolean }
@@ -97,6 +98,14 @@ export interface WorkerSupervisorOptions {
    * which is what keeps the local tests and the pre-cloud deployment usable.
    */
   readonly network?: NetworkController;
+  /**
+   * Verifies the metadata block on the running VM. When present, a worker is not reported ready until
+   * it passes — the agent and the supervisor share one cloud identity, so this is the boundary.
+   */
+  readonly metadataGuard?: () => Promise<
+    | { readonly ok: true }
+    | { readonly ok: false; readonly reason: string; readonly detail: string }
+  >;
   /** Built per stop, because the shutdown steps are application-specific. */
   readonly shutdownFor?: (applicationId: ProjectId) => Promise<ShutdownSteps>;
   readonly graceMs?: number;
@@ -258,6 +267,37 @@ export class WorkerSupervisor {
       if (!readiness.ready) {
         await this.stopAfterFailedPreparation(running, readiness.detail);
         return { ready: false, reason: 'network-not-ready', detail: readiness.detail };
+      }
+    }
+
+    /**
+     * The last gate before readiness. The agent and the supervisor share the VM's service account, so
+     * an unguarded metadata server means the agent can act as the supervisor. Refuse rather than
+     * report a worker ready that cannot be trusted.
+     */
+    if (this.options.metadataGuard) {
+      let guard: { ok: true } | { ok: false; reason: string; detail: string };
+      try {
+        guard = await this.options.metadataGuard();
+      } catch (error) {
+        // A guard that cannot run has not passed. Treating a throw as "probably fine" is how a
+        // security check becomes decorative.
+        guard = {
+          ok: false,
+          reason: 'guard-error',
+          detail: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (!guard.ok) {
+        await this.stopAfterFailedPreparation(
+          running,
+          `metadata guard failed (${guard.reason}): ${guard.detail}`,
+        );
+        return {
+          ready: false,
+          reason: 'metadata-not-guarded',
+          detail: `${guard.reason}: ${guard.detail}`,
+        };
       }
     }
 

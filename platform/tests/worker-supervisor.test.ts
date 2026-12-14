@@ -452,6 +452,65 @@ describe('outbound networking lifecycle', () => {
   });
 });
 
+describe('the metadata guard gates readiness', () => {
+  function withGuard(
+    guard: () => Promise<{ ok: true } | { ok: false; reason: string; detail: string }>,
+  ): { supervisor: WorkerSupervisor; vm: FakeVm } {
+    const clock = new ManualClock();
+    const store = new InMemoryLifecycleStore();
+    const vm = new FakeVm();
+    const supervisor = new WorkerSupervisor({ store, controller: vm, clock, metadataGuard: guard });
+    return { supervisor, vm };
+  }
+
+  it('refuses readiness and stops the VM when the block is not proven', async () => {
+    const { supervisor, vm } = withGuard(async () => ({
+      ok: false,
+      reason: 'agent-reaches-metadata',
+      detail: 'ipv4: reached 200',
+    }));
+    await supervisor.provision(APP);
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    expect(result.ready).toBe(false);
+    if (!result.ready) {
+      expect(result.reason).toBe('metadata-not-guarded');
+      expect(result.detail).toContain('agent-reaches-metadata');
+    }
+    // A VM that cannot be trusted with its own identity must not keep running agent work.
+    expect(vm.stops).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+
+  it('reports ready when the guard passes', async () => {
+    const { supervisor } = withGuard(async () => ({ ok: true }));
+    await supervisor.provision(APP);
+
+    expect(await supervisor.ensureRunning(APP, 'automatic')).toEqual({
+      ready: true,
+      startedNow: true,
+    });
+  });
+
+  it('treats a thrown guard as a failure, not as a pass', async () => {
+    const { supervisor, vm } = withGuard(async () => {
+      throw new Error('iptables not found');
+    });
+    await supervisor.provision(APP);
+
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+    // A guard that cannot run is a refusal, not a pass — and the VM it just started is stopped
+    // rather than left running behind a failed readiness check.
+    expect(result.ready).toBe(false);
+    if (!result.ready) {
+      expect(result.reason).toBe('metadata-not-guarded');
+      expect(result.detail).toContain('iptables not found');
+    }
+    expect(vm.stops).toEqual(['alpha']);
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+});
+
 describe('safe shutdown integration', () => {
   it('does not power the VM off when the checkpoint step fails', async () => {
     const { supervisor, vm } = harness({
