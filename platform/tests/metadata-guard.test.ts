@@ -17,6 +17,21 @@ import {
   type MetadataProbe,
 } from '../src/index.ts';
 
+const SCOPES = [
+  'https://www.googleapis.com/auth/devstorage.read_write',
+  'https://www.googleapis.com/auth/logging.write',
+];
+const EXPECTED_EMAIL = 'dam-exp-vm@exp-project.iam.gserviceaccount.com';
+
+/** The map form of `/instance/service-accounts/?recursive=true`, as Google documents it. */
+const IDENTITY_RAW: unknown = {
+  [EXPECTED_EMAIL]: {
+    email: EXPECTED_EMAIL,
+    scopes: SCOPES,
+    aliases: ['default'],
+  },
+};
+
 const RULES: FirewallRules = {
   ownerRule: true,
   forwardRule: true,
@@ -37,6 +52,8 @@ function input(overrides: Partial<MetadataGuardInput> = {}): MetadataGuardInput 
     probes: probes(),
     supervisorProbe: { reachable: true, detail: 'supervisor fetched a token' },
     rules: RULES,
+    identity: { raw: IDENTITY_RAW },
+    expectIdentity: { expectedEmail: EXPECTED_EMAIL, allowedScopes: SCOPES },
     ...overrides,
   };
 }
@@ -138,6 +155,88 @@ describe('the supervisor refuses to start work', () => {
 
   it('does not throw when the guard passes', () => {
     expect(() => requireMetadataGuard(input())).not.toThrow();
+  });
+});
+
+describe('the attached identity', () => {
+  function withIdentity(raw: unknown): MetadataGuardInput {
+    return input({ identity: { raw } });
+  }
+
+  it('accepts the identity the design expects', () => {
+    const decision = evaluateMetadataGuard(input());
+    expect(decision.ok).toBe(true);
+  });
+
+  it('accepts the single-object form as well as the map form', () => {
+    const single = evaluateMetadataGuard(
+      withIdentity({ email: EXPECTED_EMAIL, scopes: SCOPES, aliases: ['default'] }),
+    );
+    expect(single.ok).toBe(true);
+  });
+
+  it('refuses a VM attached to a different service account', () => {
+    const decision = evaluateMetadataGuard(
+      withIdentity({
+        '123-compute@developer.gserviceaccount.com': {
+          email: '123-compute@developer.gserviceaccount.com',
+          scopes: SCOPES,
+        },
+      }),
+    );
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) {
+      expect(decision.reason).toBe('identity-unverified');
+      expect(decision.detail).toContain('unexpected-email');
+    }
+  });
+
+  it('refuses when the metadata response is unavailable', () => {
+    const decision = evaluateMetadataGuard(input({ identity: { error: 'connection timed out' } }));
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) expect(decision.detail).toContain('unavailable');
+  });
+
+  it('refuses a response with no account, rather than assuming the expected one', () => {
+    const decision = evaluateMetadataGuard(withIdentity({}));
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) expect(decision.detail).toContain('no-account');
+  });
+
+  it('refuses more than one attached account', () => {
+    const decision = evaluateMetadataGuard(
+      withIdentity({
+        [EXPECTED_EMAIL]: { email: EXPECTED_EMAIL, scopes: SCOPES },
+        'other@exp-project.iam.gserviceaccount.com': {
+          email: 'other@exp-project.iam.gserviceaccount.com',
+          scopes: SCOPES,
+        },
+      }),
+    );
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) expect(decision.detail).toContain('multiple-accounts');
+  });
+
+  it('refuses a scope the design does not allow, which is how cloud-platform would be caught', () => {
+    const decision = evaluateMetadataGuard(
+      withIdentity({
+        [EXPECTED_EMAIL]: {
+          email: EXPECTED_EMAIL,
+          scopes: [...SCOPES, 'https://www.googleapis.com/auth/cloud-platform'],
+        },
+      }),
+    );
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) {
+      expect(decision.detail).toContain('scope-not-allowed');
+      expect(decision.detail).toContain('cloud-platform');
+    }
+  });
+
+  it('refuses a malformed response instead of treating it as missing', () => {
+    const decision = evaluateMetadataGuard(withIdentity('not-an-object'));
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) expect(decision.detail).toContain('malformed');
   });
 });
 

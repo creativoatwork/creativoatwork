@@ -63,6 +63,15 @@ export class InMemoryLifecycleStore implements LifecycleStore {
   }
 }
 
+export interface SupervisorAlert {
+  readonly at: string;
+  readonly code: 'vm-stop-failed';
+  readonly applicationId: ProjectId;
+  readonly detail: string;
+  /** Always true today: the only alert is a stop that failed. */
+  readonly vmMayStillBeRunning: boolean;
+}
+
 export type EnsureReason =
   | 'manual-stop'
   | 'manual-mode'
@@ -75,7 +84,9 @@ export type EnsureReason =
   | 'start-failed'
   | 'start-backoff'
   | 'network-not-ready'
-  | 'metadata-not-guarded';
+  | 'metadata-not-guarded'
+  /** Not readiness: the VM could not be stopped, so it may still be running and billing. */
+  | 'vm-may-still-be-running';
 
 export type EnsureRunningResult =
   | { readonly ready: true; readonly startedNow: boolean }
@@ -102,6 +113,11 @@ export interface WorkerSupervisorOptions {
    * Verifies the metadata block on the running VM. When present, a worker is not reported ready until
    * it passes — the agent and the supervisor share one cloud identity, so this is the boundary.
    */
+  /**
+   * Where a failure the operator must see is sent. Used for the one case the code cannot resolve:
+   * an attempted VM stop that failed.
+   */
+  readonly onAlert?: (alert: SupervisorAlert) => Promise<void> | void;
   readonly metadataGuard?: () => Promise<
     | { readonly ok: true }
     | { readonly ok: false; readonly reason: string; readonly detail: string }
@@ -219,6 +235,8 @@ export class WorkerSupervisor {
     try {
       outcome = await this.options.controller.start(applicationId);
     } catch (error) {
+      // A failed start may still have created an instance; the container path below verifies that a
+      // stop was attempted rather than assuming there is nothing to clean up.
       const detail = error instanceof Error ? error.message : String(error);
       // Bounded, with backoff: a boot loop that retried immediately would hammer the API and the
       // budget. `start-failed` decides between one more scheduled attempt and `failed`.
@@ -261,12 +279,23 @@ export class WorkerSupervisor {
         readiness = await this.options.network.prepare(applicationId);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
-        await this.stopAfterFailedPreparation(running, detail);
-        return { ready: false, reason: 'network-not-ready', detail };
+        const contained = await this.containFailure(running, `Outbound networking not ready: ${detail}`);
+        return {
+          ready: false,
+          reason: contained === 'unsafe-running' ? 'vm-may-still-be-running' : 'network-not-ready',
+          detail,
+        };
       }
       if (!readiness.ready) {
-        await this.stopAfterFailedPreparation(running, readiness.detail);
-        return { ready: false, reason: 'network-not-ready', detail: readiness.detail };
+        const contained = await this.containFailure(
+          running,
+          `Outbound networking not ready: ${readiness.detail}`,
+        );
+        return {
+          ready: false,
+          reason: contained === 'unsafe-running' ? 'vm-may-still-be-running' : 'network-not-ready',
+          detail: readiness.detail,
+        };
       }
     }
 
@@ -289,14 +318,12 @@ export class WorkerSupervisor {
         };
       }
       if (!guard.ok) {
-        await this.stopAfterFailedPreparation(
-          running,
-          `metadata guard failed (${guard.reason}): ${guard.detail}`,
-        );
+        const detail = `metadata guard failed (${guard.reason}): ${guard.detail}`;
+        const contained = await this.containFailure(running, detail);
         return {
           ready: false,
-          reason: 'metadata-not-guarded',
-          detail: `${guard.reason}: ${guard.detail}`,
+          reason: contained === 'unsafe-running' ? 'vm-may-still-be-running' : 'metadata-not-guarded',
+          detail,
         };
       }
     }
@@ -358,6 +385,23 @@ export class WorkerSupervisor {
   ): Promise<WorkerLifecycle> {
     const worker = await this.requireLifecycle(applicationId);
     const next = applyLifecycleEvent(worker, { type: 'configured', ...options });
+    await this.options.store.save(next);
+    return next;
+  }
+
+  /**
+   * Clears a quarantine after an operator has confirmed the VM is stopped.
+   *
+   * Deliberately manual and deliberately separate from `ensureRunning`: nothing in the system can
+   * release a quarantine on its own, because the reason it exists is that the system could not
+   * establish whether the VM was still running.
+   */
+  async release(applicationId: ProjectId): Promise<WorkerLifecycle> {
+    const worker = await this.requireLifecycle(applicationId);
+    const next = applyLifecycleEvent(worker, {
+      type: 'released',
+      at: this.options.clock.now(),
+    });
     await this.options.store.save(next);
     return next;
   }
@@ -429,7 +473,13 @@ export class WorkerSupervisor {
       const steps = await this.options.shutdownFor(applicationId);
       const report = await safeShutdown(steps, { graceMs: this.options.graceMs ?? DEFAULT_GRACE_MS });
       if (!report.ok) {
-        await this.fail(applicationId, report.detail ?? `Shutdown failed at ${report.failedAt ?? 'unknown'}`);
+        if (report.failedAt === 'stop-vm') {
+          // The shutdown got as far as powering off and could not confirm it. The VM may still be
+          // running, so this is a quarantine with an alert, not a failure to retry silently.
+          await this.quarantineUnsafe(applicationId, report.detail ?? 'The VM could not be stopped.');
+        } else {
+          await this.fail(applicationId, report.detail ?? `Shutdown failed at ${report.failedAt ?? 'unknown'}`);
+        }
         return report;
       }
       if (!(await this.teardownNetwork(applicationId))) {
@@ -450,12 +500,14 @@ export class WorkerSupervisor {
       await this.options.controller.stop(applicationId);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      await this.fail(applicationId, `VM stop failed: ${detail}`);
+      await this.quarantineUnsafe(applicationId, `VM stop failed: ${detail}`);
       return {
         ok: false,
         completed: [],
         failedAt: 'stop-vm',
-        detail,
+        detail:
+          `${detail}. The VM may still be running and billing; the worker is quarantined until an ` +
+          'operator releases it.',
         vmStopRequested: false,
         hadActiveExecution: worker.activeExecution !== null,
       };
@@ -500,17 +552,77 @@ export class WorkerSupervisor {
     }
   }
 
-  /** Stops a VM whose egress path could not be prepared, because it cannot do useful work. */
-  private async stopAfterFailedPreparation(
+  /**
+   * Contains a worker whose readiness check failed, and reports whether the VM actually stopped.
+   *
+   * Two outcomes, deliberately different:
+   *
+   * - **Stopped** → `failed`. The operator can repair and retry; nothing is running.
+   * - **Could not stop** → `quarantined` with `unsafeRunning: true`, an operator alert, and no
+   *   automatic or manual start until an operator releases it. A VM that may still be running must not
+   *   be described as failed-and-idle, because the next dispatch would treat it as available.
+   *
+   * The one thing this must never do is claim a clean stop it could not verify.
+   */
+  private async containFailure(
     worker: WorkerLifecycle,
     detail: string,
-  ): Promise<void> {
+  ): Promise<'stopped' | 'unsafe-running'> {
+    const at = this.options.clock.now();
     try {
       await this.options.controller.stop(worker.applicationId);
-    } catch {
-      // The failure to stop is reported by the lifecycle state; the original problem is the detail.
+    } catch (error) {
+      const stopDetail = error instanceof Error ? error.message : String(error);
+      const combined =
+        `${detail}. The stop attempt also failed (${stopDetail}), so the VM **may still be ` +
+        'running and billing**. Dispatch is prohibited until an operator releases this worker.';
+      const current = await this.requireLifecycle(worker.applicationId);
+      await this.options.store.save(
+        applyLifecycleEvent(current, {
+          type: 'quarantined',
+          detail: combined,
+          at,
+          unsafeRunning: true,
+        }),
+      );
+      await this.options.onAlert?.({
+        at,
+        code: 'vm-stop-failed',
+        applicationId: worker.applicationId,
+        detail: combined,
+        vmMayStillBeRunning: true,
+      });
+      return 'unsafe-running';
     }
-    await this.fail(worker.applicationId, `Outbound networking not ready: ${detail}`);
+
+    await this.fail(worker.applicationId, detail);
+    return 'stopped';
+  }
+
+  /**
+   * Records that a VM may still be running, and refuses dispatch until an operator looks.
+   *
+   * Quarantine rather than failure: `failed` is a state an automatic start may leave after a repair,
+   * and a VM that might still be up must not be started again, restarted, or dispatched to.
+   */
+  private async quarantineUnsafe(applicationId: ProjectId, detail: string): Promise<void> {
+    const current = await this.requireLifecycle(applicationId);
+    const combined = `${detail} The VM may still be running and billing.`;
+    await this.options.store.save(
+      applyLifecycleEvent(current, {
+        type: 'quarantined',
+        detail: combined,
+        at: this.options.clock.now(),
+        unsafeRunning: true,
+      }),
+    );
+    await this.options.onAlert?.({
+      at: this.options.clock.now(),
+      code: 'vm-stop-failed',
+      applicationId,
+      detail: combined,
+      vmMayStillBeRunning: true,
+    });
   }
 
   private async markStopped(applicationId: ProjectId): Promise<void> {

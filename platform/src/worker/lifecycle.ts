@@ -69,6 +69,12 @@ export interface WorkerLifecycle {
   readonly health: 'unknown' | 'healthy' | 'unreachable';
   readonly failure: string | null;
   /**
+   * True when a stop was attempted and failed, so the VM may still be running and may still be
+   * billing. A quarantine with this set is the only state a stop failure may produce: the operator
+   * must look before anything else happens, and no automatic transition may leave it.
+   */
+  readonly unsafeRunning: boolean;
+  /**
    * Consecutive start failures. Bounded by `maxStartAttempts`, and the reason it exists is the
    * requirement that a failed start cannot cause uncontrolled retries: two attempts with backoff,
    * then the worker stops and waits for a human.
@@ -107,6 +113,7 @@ export function initialLifecycle(
     activeExecution: null,
     health: 'unknown',
     failure: null,
+    unsafeRunning: false,
     startFailures: 0,
     retryAfter: null,
     maxStartAttempts: options.maxStartAttempts ?? 2,
@@ -132,8 +139,19 @@ export type LifecycleEvent =
   | { readonly type: 'stopped'; readonly at: string }
   | { readonly type: 'execution-started'; readonly taskId: TaskId; readonly at: string }
   | { readonly type: 'execution-finished'; readonly at: string }
-  | { readonly type: 'failed'; readonly detail: string; readonly at: string }
-  | { readonly type: 'quarantined'; readonly detail: string; readonly at: string }
+  | {
+      readonly type: 'failed';
+      readonly detail: string;
+      readonly at: string;
+      /** Set when a stop was attempted and failed: the VM may still be running. */
+      readonly unsafeRunning?: boolean;
+    }
+  | {
+      readonly type: 'quarantined';
+      readonly detail: string;
+      readonly at: string;
+      readonly unsafeRunning?: boolean;
+    }
   | { readonly type: 'released'; readonly at: string }
   | { readonly type: 'set-mode'; readonly mode: WorkerMode }
   | {
@@ -250,6 +268,9 @@ export function applyLifecycleEvent(worker: WorkerLifecycle, event: LifecycleEve
         lastActivityAt: event.at,
         health: 'healthy',
         failure: null,
+        // A fresh start means the VM is known to be up and, if this state was reached at all, past
+        // its guards. The uncertainty from an earlier failed stop is resolved.
+        unsafeRunning: false,
         startFailures: 0,
         retryAfter: null,
       });
@@ -292,6 +313,8 @@ export function applyLifecycleEvent(worker: WorkerLifecycle, event: LifecycleEve
         lastStoppedAt: event.at,
         activeExecution: null,
         health: 'unknown',
+        // The provider reported the instance stopped, which is what clears the earlier doubt.
+        unsafeRunning: false,
       });
 
     case 'execution-started':
@@ -318,13 +341,19 @@ export function applyLifecycleEvent(worker: WorkerLifecycle, event: LifecycleEve
         activeExecution: null,
         runningSince: null,
         stopReason: 'failure',
+        unsafeRunning: event.unsafeRunning ?? false,
       });
 
     case 'quarantined':
-      return move(worker, 'quarantined', { failure: event.detail, activeExecution: null });
+      return move(worker, 'quarantined', {
+        failure: event.detail,
+        activeExecution: null,
+        unsafeRunning: event.unsafeRunning ?? worker.unsafeRunning,
+      });
 
     case 'released':
-      return move(worker, 'stopped', { failure: null, stopReason: 'manual' });
+      // An operator has confirmed the instance is stopped; that is what clears the doubt.
+      return move(worker, 'stopped', { failure: null, stopReason: 'manual', unsafeRunning: false });
 
     case 'set-mode':
       // Changing the mode never moves the VM. Switching to automatic does not start anything; the

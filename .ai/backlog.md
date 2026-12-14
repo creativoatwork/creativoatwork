@@ -20,6 +20,8 @@ M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned
   on every bucket in the project. If the experiment's VM uses it — or if it is left with editor — the
   checkpoint and evidence bindings prove nothing. Strip the binding before creating the VM and assert
   `serviceAccounts[0].email`. The same trap exists in production.
+- **The identity parser has never seen a live metadata response.** It accepts the two documented shapes and
+  refuses anything else, which is the safe direction, but Stage 2 V3 is the first real test.
 - **The supervisor does not yet assert its own attached identity.** The metadata guard checks the rules
   and the probes; it does not compare the VM's service account against configuration. That check needs the
   real metadata response shape, so it is recorded rather than guessed at (N1.3 in

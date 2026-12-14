@@ -1,6 +1,7 @@
 # Experiment 001 — one application, one VM, measured
 
-**Status: prepared, not executed. Nothing in this document has been run.** Storage guarantees were
+**Status: prepared, not executed. Nothing in this document has been run.** Authorization is staged —
+see `docs/experiment-001-staged-authorization.md` for Stage 1/2/3 boundaries. Storage guarantees were
 corrected by `docs/experiment-001-storage-audit.md`; where this plan and that audit differ, the audit
 wins.
 **Awaiting §§14 operator approval.** The decision analysis behind A1–A15 — what each item enables, costs,
@@ -214,7 +215,7 @@ gcloud compute instances create dam-exp-vm --project=$EXP_PROJECT --zone=$ZONE \
   --machine-type=e2-standard-2 --network=dam-exp-net --subnet=dam-exp-subnet \
   --no-address --boot-disk-auto-delete \
   --service-account=dam-exp-vm@$EXP_PROJECT.iam.gserviceaccount.com \
-  --scopes=https://www.googleapis.com/auth/devstorage.read_write,https://www.googleapis.com/auth/logging.write,https://www.googleapis.com/auth/monitoring.write \
+  --scopes=https://www.googleapis.com/auth/devstorage.read_write,https://www.googleapis.com/auth/logging.write \
   --boot-disk-size=10GB --boot-disk-type=pd-balanced \
   --create-disk=name=dam-exp-data,size=30GB,type=pd-balanced,auto-delete=no \
   --shielded-secure-boot --shielded-vtpm \
@@ -294,8 +295,9 @@ Then, on the VM, run the metadata guard and the checks in `docs/m3b-security-acc
 exercisable without gVisor (S1–S4 with the mutation, S6–S9, S13, S15–S19). Record each result.
 
 The guard is a **readiness precondition**, not a formality: `src/worker/metadata-guard.ts` refuses to
-report a worker ready if any probe is missing, any path from the agent reaches the metadata server, the
-`OUTPUT` or `FORWARD` rule is absent, or the rules do not survive a reboot. The probe commands and the
+report a worker ready if the VM's attached identity is not `dam-exp-vm` with only the intended scopes, any
+probe is missing, any path from the agent reaches the metadata server, the `OUTPUT` or `FORWARD` rule is
+absent, or the rules do not survive a reboot. The probe commands and the
 mutation tests are in `docs/experiment-001-identity-boundary.md` §3. **A guard that has not been mutated
 has not been proven** — run M1–M5.
 

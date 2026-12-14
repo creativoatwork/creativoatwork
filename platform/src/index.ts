@@ -450,6 +450,7 @@ export {
 export {
   MetadataNotGuardedError,
   PROBE_COMMANDS,
+  verifyAttachedIdentity,
   REQUIRED_PROBES,
   evaluateMetadataGuard,
   requireMetadataGuard,
@@ -459,6 +460,10 @@ export {
   type MetadataGuardReason,
   type MetadataProbe,
   type MetadataProbeTarget,
+  type AttachedIdentity,
+  type IdentityExpectation,
+  type IdentityRejection,
+  type IdentityVerification,
 } from './worker/metadata-guard.ts';
 
 export {
@@ -466,6 +471,7 @@ export {
   WorkerSupervisor,
   type EnsureReason,
   type EnsureRunningResult,
+  type SupervisorAlert,
   type FleetSpendSource,
   type LifecycleStore,
   type StartOutcome,

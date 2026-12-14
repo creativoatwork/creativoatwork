@@ -15,6 +15,7 @@ import {
   type ProjectId,
   type ShutdownSteps,
   type StartOutcome,
+  type SupervisorAlert,
   type VmController,
 } from '../src/index.ts';
 import { ManualClock } from './support/doubles.ts';
@@ -508,6 +509,124 @@ describe('the metadata guard gates readiness', () => {
     }
     expect(vm.stops).toEqual(['alpha']);
     expect((await supervisor.get(APP))?.state).toBe('failed');
+  });
+});
+
+describe('a stop that fails is recorded, alerted and quarantined', () => {
+  it('quarantines the worker when the guard fails and the VM cannot be stopped', async () => {
+    const alerts: SupervisorAlert[] = [];
+    const clock = new ManualClock();
+    const store = new InMemoryLifecycleStore();
+    const vm = new FakeVm();
+    const supervisor = new WorkerSupervisor({
+      store,
+      controller: vm,
+      clock,
+      onAlert: (alert) => {
+        alerts.push(alert);
+      },
+      metadataGuard: async () => ({
+        ok: false,
+        reason: 'agent-reaches-metadata',
+        detail: 'ipv4: reached',
+      }),
+    });
+    vm.failStop = new Error('instance busy in another operation');
+
+    await supervisor.provision(APP);
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('vm-may-still-be-running');
+
+    const worker = await supervisor.get(APP);
+    // Quarantined, not failed: `failed` is a state automatic work may leave after a repair, and a VM
+    // that might still be running must never be restarted into service.
+    expect(worker?.state).toBe('quarantined');
+    expect(worker?.unsafeRunning).toBe(true);
+    expect(worker?.failure).toContain('may still be running');
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ code: 'vm-stop-failed', vmMayStillBeRunning: true });
+
+    // Dispatch is prohibited: automatic start is refused, and so is a manual one.
+    const automatic = await supervisor.ensureRunning(APP, 'automatic');
+    expect(automatic.ready).toBe(false);
+    if (!automatic.ready) expect(automatic.reason).toBe('quarantined');
+    const manual = await supervisor.ensureRunning(APP, 'manual');
+    expect(manual.ready).toBe(false);
+    if (!manual.ready) expect(manual.reason).toBe('quarantined');
+  });
+
+  it('reports failed, not quarantined, when the VM does stop', async () => {
+    const alerts: SupervisorAlert[] = [];
+    const clock = new ManualClock();
+    const store = new InMemoryLifecycleStore();
+    const vm = new FakeVm();
+    const supervisor = new WorkerSupervisor({
+      store,
+      controller: vm,
+      clock,
+      onAlert: (alert) => {
+        alerts.push(alert);
+      },
+      metadataGuard: async () => ({ ok: false, reason: 'rule-missing', detail: 'no owner rule' }),
+    });
+
+    await supervisor.provision(APP);
+    const result = await supervisor.ensureRunning(APP, 'automatic');
+
+    expect(result.ready).toBe(false);
+    if (!result.ready) expect(result.reason).toBe('metadata-not-guarded');
+    expect((await supervisor.get(APP))?.state).toBe('failed');
+    expect((await supervisor.get(APP))?.unsafeRunning).toBe(false);
+    // No alert: the containment worked, so there is nothing for an operator to chase.
+    expect(alerts).toEqual([]);
+  });
+
+  it('never reports a clean stop when a manual stop cannot verify the VM went down', async () => {
+    const alerts: SupervisorAlert[] = [];
+    const clock = new ManualClock();
+    const store = new InMemoryLifecycleStore();
+    const vm = new FakeVm();
+    const supervisor = new WorkerSupervisor({
+      store,
+      controller: vm,
+      clock,
+      onAlert: (alert) => {
+        alerts.push(alert);
+      },
+    });
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'manual');
+
+    vm.failStop = new Error('rpc deadline exceeded');
+    const report = await supervisor.manualStop(APP);
+
+    expect(report.ok).toBe(false);
+    expect(report.vmStopRequested).toBe(false);
+    if (!report.ok) expect(report.failedAt).toBe('stop-vm');
+    expect((await supervisor.get(APP))?.state).toBe('quarantined');
+    expect((await supervisor.get(APP))?.unsafeRunning).toBe(true);
+    expect(alerts).toHaveLength(1);
+  });
+
+  it('clears the doubt once a later stop reports the VM stopped', async () => {
+    const clock = new ManualClock();
+    const store = new InMemoryLifecycleStore();
+    const vm = new FakeVm();
+    const supervisor = new WorkerSupervisor({ store, controller: vm, clock });
+
+    await supervisor.provision(APP);
+    await supervisor.ensureRunning(APP, 'manual');
+    vm.failStop = new Error('transient');
+    await supervisor.manualStop(APP);
+    expect((await supervisor.get(APP))?.unsafeRunning).toBe(true);
+
+    // An operator releases the quarantine after confirming the instance is stopped.
+    const released = await supervisor.release(APP);
+    expect(released.state).toBe('stopped');
+    expect(released.unsafeRunning).toBe(false);
   });
 });
 

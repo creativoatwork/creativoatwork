@@ -6,6 +6,43 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — A failed stop quarantines; identity is asserted before readiness
+
+**Decision.** Three changes to the guard path, and authorization is split into three stages.
+
+**A failed VM stop must not look like a failure.** Previously a readiness failure attempted a stop and
+then marked the worker `failed` regardless of whether the stop worked. But `failed` is a state automatic
+work may leave after a repair — so a VM that might still be running would be treated as available. Now:
+stop succeeds → `failed`; **stop fails → `quarantined` with `unsafeRunning: true`**, an operator alert, and
+both automatic *and* manual starts refused until `release()`. `failed` and `quarantined` are different
+answers to "is anything still running", and the code now distinguishes them.
+
+**The identity of the VM is part of the guard, not adjacent to it.** The guard proved the firewall rules
+but not *whose* credentials they protect. A VM attached to the default compute account — which usually
+carries `roles/editor` — would pass every other check. `verifyAttachedIdentity()` now parses both
+documented metadata response shapes, refuses an unexpected, missing, multiple or malformed identity, and
+refuses any OAuth scope outside the design. It is a **required** input: an optional identity check is one
+that will eventually be omitted.
+
+**`monitoring.write` removed.** It served `roles/monitoring.metricWriter`, which was removed two reviews
+ago; the metrics this experiment reads are collected by the platform, not published by the guest. A scope
+kept "because it was in the list" is a permission with no purpose. Scopes and IAM are both gates: a scope
+restricts and never grants, but a broad scope removes the second gate.
+
+**Authorization is staged.** Stage 1 provisions stopped resources; Stage 2 verifies the security controls
+with no workload; Stage 3 runs the harmless workload and measures. Each requires its own explicit decision,
+because each adds a class of risk the previous stage cannot test.
+
+**On the mutation tests, stated because it is easy to get backwards:** deleting the metadata rule and
+observing that the agent can reach the server is a **vulnerability demonstration**, not a passing security
+result. The security result is always that the guard refuses and no workload starts.
+
+**Verification.** `npm run verify` → 28 files, 905 tests: 10 for the identity parser, 4 for stop-failure
+containment and quarantine. Nothing provisioned; A1–A15 pending; the live metadata response has not been
+seen yet, which the backlog records.
+
+---
+
 ## 2026-12-13 — The metadata block is the identity boundary, and it fails closed
 
 **Decision.** The metadata block becomes a **fail-closed readiness gate in code**, not a checklist item.
