@@ -230,7 +230,7 @@ provision.** Only the operator's explicit instruction, after ticking these, auth
 
 | # | Decision | Recommendation | Note |
 |---|---|---|---|
-| A4 | Grant the operator six roles on `$EXP_PROJECT` only, plus `roles/billing.user` on the billing account for the duration | **APPROVE** | Remove the project bindings after; the billing-account binding is the one to revisit immediately |
+| A4 | Grant the operator six roles on `$EXP_PROJECT` only; the billing link and the Owner grant are the creator's | **APPROVE** | The six are serviceusageAdmin, compute.admin, storage.admin, iam.serviceAccountAdmin, iam.serviceAccountUser, projectDeleter — see `experiment-001-iam-audit.md` §3 |
 | A5 | Worker gets **three bindings**: logWriter (project), objectUser (checkpoint bucket), objectCreator (evidence bucket) | **APPROVE** | Corrected from two roles; §1.5 explains why this is narrower, not broader |
 
 ### 4.2 Security acknowledgements

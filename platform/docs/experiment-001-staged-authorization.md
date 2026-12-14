@@ -228,7 +228,7 @@ Idle floor ≈ **$4/month**; Stage 1 itself ≈ **$0.01**. Total experiment ≈ 
 | A1 | Create `$EXP_PROJECT` | `resourcemanager.projects.create` | Org | Operator | `projects describe` | Provisioning | 1 | **PENDING** |
 | A2 | `$5` ceiling, `$2` alert | `billing.budgets.*` | Billing account | Billing owner | Budget listing | Spending | 1 | **PENDING** |
 | A3 | Two disks bill from creation | — | — | Operator | Signed | Acknowledgement | 1 | **PENDING** |
-| A4 | Six project roles; billing link by the owner | see stages | `$EXP_PROJECT` | Operator / owner | IAM diff on production = empty | Permission | 1 | **PENDING** |
+| A4 | Six project roles; billing link and Owner by the creator | serviceusageAdmin, compute.admin, storage.admin, iam.serviceAccountAdmin, iam.serviceAccountUser, projectDeleter — **Owner is the creator's, not the operator's** | `$EXP_PROJECT` | Operator / billing owner | IAM diff on production = empty; `roles/owner` lists only the creator; **no service account holds Owner** | Permission | 1 | **PENDING** |
 | A5 | Three VM-SA bindings + **passing identity and metadata guard** | logWriter, objectUser, objectCreator | Project + 2 buckets | Operator | guard output including N1.3 | Permission | 2 | **PENDING** |
 | A6 | Unix permissions are not a sandbox | — | — | Operator | Statement | Acknowledgement | 2 | **PENDING** |
 | A7 | gVisor out of scope | — | — | Operator | G1–G8 unticked | Acknowledgement | 2 | **PENDING** |

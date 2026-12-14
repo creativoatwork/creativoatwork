@@ -81,12 +81,13 @@ Every resource is created **stopped or empty**. No NAT, no external IP, no workl
 | # | Resource | Region / scope | Owner (who creates) | Purpose | Permissions involved | On cleanup |
 |---|---|---|---|---|---|---|
 | 1 | Project `$EXP_PROJECT` | global | **Billing-account owner** creates and links; operator works only inside it | The experiment's whole footprint | `resourcemanager.projects.create` (org-level, **not** granted to the operator) | `projects delete` |
+| 1b | **`roles/owner` on the project, held by its creator** | project | automatic on creation | Administration and the recovery path; **not** one of the operator's limited roles | `resourcemanager.projects.setIamPolicy`, `.delete` | removed with the project |
 | 2 | APIs ×6: compute, oslogin, iap, logging, monitoring, storage | project | Operator | The minimum for the resources below | `serviceusage.services.enable` | removed with the project |
 | 3 | Service account `dam-exp-vm` | project | Operator | **The VM's identity, used by the supervisor** — not by the agent | `iam.serviceAccounts.create` | deleted before the project |
-| 4 | IAM: `roles/logging.logWriter` | project | Operator | Guest logging | — | removed with the project |
+| 4 | IAM: `roles/logging.logWriter` | project | **Owner** (needs `setIamPolicy`) | Guest logging | `resourcemanager.projects.setIamPolicy` | removed with the project |
 | 5 | IAM: `roles/storage.objectUser` on the checkpoint bucket | bucket | Operator | Checkpoint read/write/delete by the supervisor | — | removed with the bucket |
 | 6 | IAM: `roles/storage.objectCreator` on the evidence bucket | bucket | Operator | Append-only evidence | — | removed with the bucket |
-| 7 | **Remove** `roles/editor` from `<num>-compute@developer.gserviceaccount.com` | project | Operator | The single most important Stage 1 action: that account can otherwise read, overwrite and delete every object | `resourcemanager.projects.setIamPolicy` | n/a |
+| 7 | **Remove** `roles/editor` from `<num>-compute@developer.gserviceaccount.com` | project | **Owner** (needs `setIamPolicy`) | The single most important Stage 1 action: that account can otherwise read, overwrite and delete every object | `resourcemanager.projects.setIamPolicy` | n/a |
 | 8 | VPC `dam-exp-net` | `us-central1` | Operator | Isolation for the VM | `compute.networks.create` | deleted |
 | 9 | Subnet `dam-exp-subnet` `10.20.0.0/24` | `us-central1` | Operator | Address space, no external address | `compute.subnetworks.create` | deleted |
 | 10 | Cloud Router `dam-exp-router` | `us-central1` | Operator | Required container for NAT in Stage 3; no NAT created now | `compute.routers.create` | deleted |
@@ -113,8 +114,18 @@ any model provider credential.
 |---|---|---|
 | Create the project | **Billing-account owner** | The operator must not hold `resourcemanager.projects.create` at organisation scope. Project creation is an account-level capability, not an experiment-level one |
 | Link it to billing | **Billing-account owner**, manually | `billing.resourceAssociations.create` exists only at account scope. The operator receiving it would be the broadest permission in the plan and could authorise spend on any project it was handed |
-| Grant the operator roles **inside** the project | Owner, after creation | Six roles, project-scoped, plus `resourcemanager.projects.delete` for cleanup |
+| Grant the operator roles **inside** the project | Owner, after creation | Six roles, project-scoped (see S1.2) |
 | Everything else | Operator | Inside the project only |
+| Perform the two IAM-policy changes (strip the default SA's Editor, bind `logWriter` to `dam-exp-vm`) | **Owner** | `resourcemanager.projects.setIamPolicy` belongs to `projectIamAdmin` or `owner`; `projectIamAdmin` can grant Owner to itself, so it is not given to the operator |
+
+**The creator is Owner, automatically.** `gcloud projects create` grants `roles/owner` to the creating
+principal; the plan previously omitted this and presented the limited roles as the whole picture. Owner is
+retained by the creator as the recovery path (removing it removes the ability to repair a broken IAM
+state), it is never granted to a service account, and it is not counted among the operator's roles.
+
+**If the operator is also the billing-account owner** — likely in a one-person studio — then the operator
+*is* the Owner, and the least-privilege statements here apply to the platform and to delegation rather than
+to them. That is recorded in the exit evidence as X12 rather than glossed over.
 
 **Independence, and how to prove it.**
 
@@ -218,6 +229,7 @@ none can pass by being skipped.
 | X9 | No workload has executed | `gcloud compute instances get-serial-port-output` unavailable (serial off); check the boot log is absent and that the guard has never run | no workload record |
 | X10 | Inventory independently verified | The §6 block run twice, compared | identical output |
 | X11 | Evidence retained outside the project | `docs/experiment-001-stage1-evidence.md` committed with the pasted output | file exists |
+| X12 | The Owner arrangement is recorded | `gcloud projects get-iam-policy $P --flatten='bindings[].members' --filter='bindings.role:roles/owner' --format='value(bindings.members)'` | Exactly the creator, named in the evidence; **no service account** |
 
 **Stage 1 does not authorize Stage 2 or Stage 3.** Each needs its own instruction.
 
@@ -253,8 +265,9 @@ Expected: `ACTIVE`, and the expected billing account.
 ### S1.2 — Hand the project to the operator (billing owner)
 
 ```bash
-for role in roles/compute.admin roles/iap.tunnelResourceAccessor roles/compute.osAdminLogin \
-            roles/iam.serviceAccountUser roles/storage.admin roles/serviceusage.serviceAdmin \
+# Six, each mapped to a Stage 1 step. IAP and OS Login belong to Stage 2 and are granted then.
+for role in roles/serviceusage.serviceAdmin roles/compute.admin roles/storage.admin \
+            roles/iam.serviceAccountAdmin roles/iam.serviceAccountUser \
             roles/resourcemanager.projectDeleter; do
   gcloud projects add-iam-policy-binding $EXP_PROJECT \
     --member="user:$OPERATOR_EMAIL" --role="$role" --condition=None
@@ -264,7 +277,8 @@ gcloud projects get-iam-policy $EXP_PROJECT --flatten='bindings[].members' \
   --filter="bindings.members:user:$OPERATOR_EMAIL" --format='value(bindings.role)'
 ```
 
-Expected: exactly those seven, nothing else.
+Expected: exactly those six, and **no `roles/owner` and no `roles/editor`** on the operator (unless the
+operator is the project's creator, in which case Owner is expected and recorded as X12).
 
 ### S1.3 — APIs
 
@@ -277,7 +291,10 @@ gcloud services list --enabled --project=$EXP_PROJECT --format='value(config.nam
 
 Expected: exactly six.
 
-### S1.4 — **Strip the default compute account's Editor** (the important one)
+### S1.4 — **Strip the default compute account's Editor** (the important one — **Owner runs this**)
+
+> This requires `resourcemanager.projects.setIamPolicy`. The operator's six roles deliberately do not
+> include it (`projectIamAdmin` can grant Owner to itself), so the project Owner performs this step.
 
 ```bash
 NUM=$(gcloud projects describe $EXP_PROJECT --format='value(projectNumber)')
@@ -313,6 +330,7 @@ gcloud storage buckets add-iam-policy-binding gs://dam-exp-evidence-$EXP_PROJECT
   --member="serviceAccount:dam-exp-vm@$EXP_PROJECT.iam.gserviceaccount.com" \
   --role="roles/storage.objectCreator" --project=$EXP_PROJECT
 
+# Owner performs this binding: it is a project-level setIamPolicy.
 gcloud projects add-iam-policy-binding $EXP_PROJECT \
   --member="serviceAccount:dam-exp-vm@$EXP_PROJECT.iam.gserviceaccount.com" \
   --role="roles/logging.logWriter" --condition=None

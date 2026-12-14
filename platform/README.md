@@ -48,6 +48,8 @@ platform/
                           Stage 1/2/3 boundaries, M0-M5 matrix, stop-failure containment
     experiment-001-stage1-plan.md
                           Stage 1 execution plan: N1.3 endpoints, inventory, commands, exit criteria
+    experiment-001-iam-audit.md
+                          creator-owner resolution, corrected six roles, inheritance check
     operations.md         inventory, cost, IAM list, secrets, deploy, rollback
     security-architecture-review-2026-12-13.md
                           why a shared Firebase project is not a boundary
