@@ -75,8 +75,9 @@ platform/tests/              551 tests
 dedicated VM per application, stopped by default). The orchestration engine (registration, worker
 identity, dispatch, executors, budgets, checkpoints, adapters, CI) exists and the review fixed four
 defects. M3-A is a provisioning specification only: no resource exists. Experiment 001 (one project, one VM,
-lifecycle-managed NAT, $5 cap) is specified in `platform/docs/experiment-001-plan.md` and has not been
-run; the agent sandbox decision (gVisor) is in `platform/docs/adr-002-agent-sandbox.md`. The operator creates the
+lifecycle-managed NAT, $5 authorization ceiling, two buckets with different worker grants) is specified
+in `platform/docs/experiment-001-plan.md` and `platform/docs/experiment-001-final-spec.md`, and has not
+been run; the agent sandbox decision (gVisor) is in `platform/docs/adr-002-agent-sandbox.md`. The operator creates the
 projects; the platform holds no project-creation authority. M1 delivered the core plus the
 adapters that prove it locally — a Firestore
 event log verified against the emulator, a runtime that executes real gate processes, real git, real

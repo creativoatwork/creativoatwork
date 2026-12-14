@@ -16,6 +16,14 @@ M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned
 - **Cloud NAT's cost for a stopped VM is undocumented.** Rather than guess, the gateway becomes part of
   the VM lifecycle (created on start, deleted on stop). That must be proven reliable in M3-B2; the
   fallback is ≈ $4.5/month per idle application.
+- **The evidence bucket's retention policy blocks the operator's own cleanup.** It is a 1-day policy
+  precisely so it stops the worker, not the operator; cleanup clears it after copying evidence out. Both
+  the plan and the final spec say so, because a cleanup that fails on its last step is how a project
+  survives past its 24-hour deadline.
+- **Production evidence must outlive the application's project.** In the experiment the evidence is
+  copied out and the project deleted. In production that would destroy the audit trail along with the
+  billing stop, so evidence must be exported to a long-lived project with a *locked* retention policy.
+  Not implemented; recorded in `platform/docs/experiment-001-final-spec.md` §1.4.
 - **NAT orphan recovery is designed and unit-tested, but not running.** `planReconciliation` classifies
   resources by ownership labels; during the experiment the operator runs it by hand. Cloud Scheduler +
   control-plane endpoint is M3-B (≈ $0.10/month), so until then a resource left by a crash is found by a

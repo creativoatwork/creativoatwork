@@ -27,7 +27,17 @@ platform/
     model-integration.md  provider contracts, permissions, usage, termination
     adr-001-vm-lifecycle.md
                           one VM per application, stopped by default; state machine, safe shutdown
-    cost-model.md         prices, sizing, and scenarios for 1, 5 and 10 applications
+    cost-model.md         verified rates, stopped-VM costs, scenarios for 1/5/10 applications
+    m3b-security-acceptance.md
+                          VM-level security tests, with mutation controls
+    adr-002-agent-sandbox.md
+                          why Unix permissions are not a sandbox; gVisor recommendation
+    experiment-001-plan.md
+                          the first cloud measurement: architecture, procedure, costs, cleanup
+    experiment-001-authorization.md
+                          pre-authorization review: A1-A15 analysed, NAT orphan recovery, go/no-go
+    experiment-001-final-spec.md
+                          worker/operator IAM analysis, spending safeguards, consolidated spec
     operations.md         inventory, cost, IAM list, secrets, deploy, rollback
     security-architecture-review-2026-12-13.md
                           why a shared Firebase project is not a boundary

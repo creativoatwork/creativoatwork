@@ -6,6 +6,45 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — Evidence must be undeletable by the worker being measured
+
+**Decision.** The experiment splits its storage in two: a checkpoint bucket the worker may delete from,
+and an evidence bucket it may only append to. The worker's grants become three bindings instead of two,
+and `roles/billing.user` is added to the operator's prerequisites as an account-scoped exception.
+
+**The defect this fixes was in my own plan.** A single bucket with `roles/storage.objectAdmin` let the
+worker delete the evidence it was being evaluated against — and "the worker was compromised" is precisely
+the scenario where evidence matters. Splitting the bucket makes the boundary structural rather than a
+naming convention: the binding that can write evidence has no delete permission anywhere.
+
+| Repository | Worker grant | Can delete? |
+|---|---|---|
+| Checkpoints | `roles/storage.objectUser` on that bucket | Yes — rotation genuinely needs it |
+| Evidence | `roles/storage.objectCreator` on that bucket | **No** — append only, not even list |
+
+Three further locks on the evidence: a 1-day **retention policy** (so even a misconfigured binding cannot
+delete early), **create-only writes** (`ifGenerationMatch=0`), and no versioning (which would let a
+writer manufacture confusing history). Retention **lock** is deliberately not used: it is irreversible and
+would block the project deletion that A14 requires.
+
+**Logging cannot be narrowed without cost to the operator.** `roles/logging.logWriter` includes
+`logging.logEntries.create` and not reads or deletes. A custom role with only that permission is
+strictly narrower and is recommended for production; for the experiment it would require
+`roles/iam.roleAdmin` on the operator, which is a broader grant than the narrowing is worth for two
+hours. The honest mitigation for the residual risk (log spoofing) is that the evidence bucket, not the
+logs, is the record of record.
+
+**The billing-account permission was missing from the earlier spec.** Linking a project to billing needs
+`roles/billing.user` on the *billing account*; there is no project-scoped equivalent. It is the broadest
+permission in the plan because it can authorise spend on any project it is handed, so it is called out
+rather than folded into "six roles".
+
+**Verification.** `npm run verify` → 25 files, 837 tests. Documentation only in this change; the
+IAM analysis is prose because no infrastructure exists to test it against. A1–A15 remain unticked and
+provisioning remains unauthorized.
+
+---
+
 ## 2026-12-13 — Experiment 001 pre-authorization review
 
 **Decision.** Experiment 001 is recommended **GO, conditional on six conditions**, with the worker service

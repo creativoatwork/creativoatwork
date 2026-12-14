@@ -80,14 +80,17 @@ Granted on `$EXP_PROJECT` for the duration, and only there:
 
 ### 4.2 Worker service account `dam-exp-worker`
 
-| Role | Scope | Never |
-|---|---|---|
-| `roles/logging.logWriter` | project | no `compute.*`, no log reads |
-| `roles/storage.objectAdmin` | **on the checkpoint bucket only** | no project-wide storage |
+| Role | Scope | Effect |
+|---|---|---|---|
+| `roles/logging.logWriter` | project | Append log entries; **no log reads, no deletion** |
+| `roles/storage.objectUser` | **checkpoint bucket only** | Create, read, list, delete checkpoints — rotation needs delete |
+| `roles/storage.objectCreator` | **evidence bucket only** | Append evidence; **no read, no list, no delete** |
 
-`roles/monitoring.metricWriter` was listed in an earlier draft and removed on review: the uptime metric
-this experiment reads is collected by the platform, not published by the guest, so the worker never needs
-to write it. See `docs/experiment-001-authorization.md` §1.1.
+Two corrections from review. `roles/monitoring.metricWriter` was removed: the uptime metric this
+experiment reads is collected by the platform, not published by the guest. And a single bucket with
+`objectAdmin` was split into two, because it let the worker delete the evidence it was being measured
+against. The full analysis, including what a compromised worker could do with each binding, is in
+`docs/experiment-001-final-spec.md` §1.
 
 **Forbidden everywhere in this project**, and worth grepping for afterwards:
 
@@ -177,11 +180,21 @@ gcloud compute networks create dam-exp-net --subnet-mode=custom --project=$EXP_P
 gcloud compute networks subnets create dam-exp-subnet --network=dam-exp-net \
   --region=$REGION --range=10.20.0.0/24 --project=$EXP_PROJECT
 
+# Two buckets, deliberately: the worker may delete its own checkpoints but not the evidence
+# it is being measured against. See docs/experiment-001-final-spec.md §1.2.
 gcloud storage buckets create gs://dam-exp-ckpt-$EXP_PROJECT --location=$REGION \
   --uniform-bucket-level-access --project=$EXP_PROJECT
 gcloud storage buckets add-iam-policy-binding gs://dam-exp-ckpt-$EXP_PROJECT \
   --member="serviceAccount:dam-exp-worker@$EXP_PROJECT.iam.gserviceaccount.com" \
-  --role="roles/storage.objectAdmin" --project=$EXP_PROJECT
+  --role="roles/storage.objectUser" --project=$EXP_PROJECT
+
+gcloud storage buckets create gs://dam-exp-evidence-$EXP_PROJECT --location=$REGION \
+  --uniform-bucket-level-access --project=$EXP_PROJECT
+gcloud storage buckets update gs://dam-exp-evidence-$EXP_PROJECT --retention-period=1d \
+  --project=$EXP_PROJECT
+gcloud storage buckets add-iam-policy-binding gs://dam-exp-evidence-$EXP_PROJECT \
+  --member="serviceAccount:dam-exp-worker@$EXP_PROJECT.iam.gserviceaccount.com" \
+  --role="roles/storage.objectCreator" --project=$EXP_PROJECT
 
 gcloud compute routers create dam-exp-router --network=dam-exp-net --region=$REGION \
   --project=$EXP_PROJECT
@@ -269,10 +282,17 @@ and the commit gives the checkpoint step something to preserve.
 ```bash
 # On the VM:
 sudo -u dam-agent sh -c 'cd /srv/workspace && git rev-parse HEAD > /srv/dam-checkpoint.sha'
+
+# Checkpoint: mutable, the worker may rotate it.
 gcloud storage cp /srv/dam-checkpoint.sha \
   gs://dam-exp-ckpt-$EXP_PROJECT/checkpoints/run-001/checkpoint.sha --project=$EXP_PROJECT
 gcloud storage cat gs://dam-exp-ckpt-$EXP_PROJECT/checkpoints/run-001/checkpoint.sha \
   --project=$EXP_PROJECT   # must print the same SHA
+
+# Evidence: append-only. --if-generation-match=0 makes an existing object an error rather than an overwrite.
+gcloud storage cp /srv/dam-checkpoint.sha \
+  gs://dam-exp-evidence-$EXP_PROJECT/run-001/checkpoint.sha \
+  --if-generation-match=0 --project=$EXP_PROJECT
 ```
 
 ### S6 — Stop and remove NAT (10 min, ≈ $0)
@@ -409,8 +429,18 @@ gcloud compute disks delete dam-exp-data --zone=$ZONE --project=$EXP_PROJECT --q
 
 # 3. Evidence out, then storage.
 mkdir -p ./experiment-001-evidence
+gcloud storage cp -r gs://dam-exp-evidence-$EXP_PROJECT ./experiment-001-evidence/ --project=$EXP_PROJECT
 gcloud storage cp -r gs://dam-exp-ckpt-$EXP_PROJECT ./experiment-001-evidence/ --project=$EXP_PROJECT
+
+# The evidence bucket has a 1-day retention policy, so its objects cannot be deleted yet. The
+# operator clears the policy first — it exists to stop the *worker* deleting evidence, not to stop
+# the operator cleaning up. Only do this after the copy above.
+gcloud storage buckets update gs://dam-exp-evidence-$EXP_PROJECT --clear-retention-period \
+  --project=$EXP_PROJECT
+
+gcloud storage rm -r gs://dam-exp-evidence-$EXP_PROJECT --project=$EXP_PROJECT
 gcloud storage rm -r gs://dam-exp-ckpt-$EXP_PROJECT --project=$EXP_PROJECT
+gcloud storage buckets delete gs://dam-exp-evidence-$EXP_PROJECT --project=$EXP_PROJECT
 gcloud storage buckets delete gs://dam-exp-ckpt-$EXP_PROJECT --project=$EXP_PROJECT
 
 # 4. Network and identity.
@@ -485,8 +515,10 @@ Nothing below is ticked. Each item is a decision, not a step.
 - [ ] A1. I approve creating a **new** project `$EXP_PROJECT`, not touching `creativoatwork-54e65`.
 - [ ] A2. I approve the billing cap: **$5.00**, with a $2 budget alert.
 - [ ] A3. I understand the idle floor is real: two disks start billing at S1, before anything runs.
-- [ ] A4. I approve granting myself the six roles in §4.1, on this project only, for the experiment's duration.
-- [ ] A5. I approve the worker service account having exactly the **two** roles in §4.2 and nothing else.
+- [ ] A4. I approve granting myself the six roles in §4.1, on this project only, for the experiment's
+      duration, plus `roles/billing.user` on the billing account to link the project. The billing role is
+      account-scoped and is the broadest permission in this plan; I will remove it after the experiment.
+- [ ] A5. I approve the worker service account having exactly the **three bindings** in §4.2 (one project, two bucket-scoped) and nothing else.
 - [ ] A6. I have read `docs/adr-002-agent-sandbox.md` and accept that **Unix permissions are not the
       sandbox**; this experiment validates permissions and NAT, not the final agent boundary.
 - [ ] A7. I accept that gVisor (G1–G8) is **not** part of this experiment and must be validated before
