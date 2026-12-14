@@ -450,6 +450,9 @@ export {
 export {
   MetadataNotGuardedError,
   PROBE_COMMANDS,
+  IDENTITY_ENDPOINTS,
+  parseScopes,
+  parseServiceAccountEmail,
   verifyAttachedIdentity,
   REQUIRED_PROBES,
   evaluateMetadataGuard,
@@ -462,6 +465,7 @@ export {
   type MetadataProbeTarget,
   type AttachedIdentity,
   type IdentityExpectation,
+  type IdentityProbe,
   type IdentityRejection,
   type IdentityVerification,
 } from './worker/metadata-guard.ts';

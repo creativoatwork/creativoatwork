@@ -6,6 +6,37 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — Identity is asserted from one line, not a JSON object
+
+**Decision.** N1.3 reads the documented plain-text endpoint
+`/instance/service-accounts/default/email` instead of the JSON account list, and treats ambiguity as a
+rejection rather than an interpretation.
+
+**Reasoning.** `?recursive=true` returns an object keyed by email, which can contain one account, several,
+or a differently-shaped payload. Every caller then decides what "the" identity is — and a check whose
+answer depends on the caller's reading is not an assertion. The email endpoint answers exactly one question
+with exactly one line, so the parser can be strict: **two lines is `malformed`, not "take the first"**, and
+an empty body is `empty`, not "assume the expected account".
+
+**Scope handling.** Scopes come from `…/default/scopes`, one per line. An empty list passes — no scopes is
+the most restricted state, not a missing answer — and any scope outside the design fails, which is how a
+`cloud-platform` VM would be caught.
+
+**Infrastructure boundary, restated for Stage 1.** The billing-account owner creates and links the project;
+the operator holds no org-level creation and no billing role. This is not a formality: the operator with
+`billing.resourceAssociations.create` could authorise spend on any project it was handed, which is a
+broader capability than everything else in the plan combined.
+
+**The step that decides Stage 1.** Stripping `roles/editor` from the default compute service account
+(S1.4). If it cannot be removed, the correct action is to delete the project — a project in that state
+cannot be described as isolated, and continuing would make every later isolation claim conditional on a
+permission that was never fixed.
+
+**Verification.** `npm run verify` → 28 files, 910 tests, 31 of them on the metadata guard and 13 on the
+identity path. Nothing provisioned; Stage 1 not authorized.
+
+---
+
 ## 2026-12-13 — A failed stop quarantines; identity is asserted before readiness
 
 **Decision.** Three changes to the guard path, and authorization is split into three stages.

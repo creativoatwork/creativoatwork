@@ -53,18 +53,30 @@ export interface FirewallRules {
 }
 
 /**
- * The attached identity, as the metadata server reports it.
+ * The attached identity.
  *
- * Response shapes, per Google's documented Compute Engine metadata endpoints:
+ * Read from the documented plain-text endpoints, not from a JSON blob:
  *
- * - `GET /instance/service-accounts/?recursive=true` → an object **keyed by account email**:
- *   `{ "<email>": { "email": "<email>", "scopes": ["..."], "aliases": ["default"] } }`
- * - `GET /instance/service-accounts/default/?recursive=true` → that single inner object.
+ * ```
+ * GET http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email
+ * Metadata-Flavor: Google
+ * → text/plain, one line: "dam-exp-vm@exp-project.iam.gserviceaccount.com"
  *
- * Both are accepted, because which one the supervisor calls is an implementation detail and a parser
- * that only handles one is a parser that fails on the other. A response that is neither shape is
- * `malformed` rather than "no identity", so a format change cannot be mistaken for a missing account.
+ * GET http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/scopes
+ * Metadata-Flavor: Google
+ * → text/plain, one scope per line
+ * ```
+ *
+ * The earlier revision parsed the JSON form of `/service-accounts/?recursive=true`. That endpoint also
+ * works, and it is the wrong choice for an assertion: a JSON object with one expected key, or several,
+ * or a differently-shaped payload all require the caller to decide what "the" identity is. The email
+ * endpoint answers exactly one question with exactly one line, so "ambiguous" becomes a rejection rather
+ * than an interpretation.
+ *
+ * `169.254.169.254` may be used instead of the hostname; the block in §3 of the staged-authorization
+ * document covers both, which is why either is acceptable here.
  */
+
 export interface AttachedIdentity {
   readonly email: string;
   readonly scopes: readonly string[];
@@ -76,84 +88,96 @@ export interface IdentityExpectation {
   readonly allowedScopes: readonly string[];
 }
 
+/** What the supervisor fetched. A failed fetch is a value, not an exception, so it cannot be skipped. */
+export interface IdentityProbe {
+  readonly email: { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string };
+  readonly scopes: { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string };
+}
+
 export type IdentityRejection =
   | 'unavailable'
+  | 'empty'
   | 'malformed'
-  | 'no-account'
-  | 'multiple-accounts'
   | 'unexpected-email'
+  | 'scope-unavailable'
   | 'scope-not-allowed';
 
 export type IdentityVerification =
   | { readonly ok: true; readonly identity: AttachedIdentity }
   | { readonly ok: false; readonly reason: IdentityRejection; readonly detail: string };
 
-function asIdentity(value: unknown): AttachedIdentity | null {
-  if (typeof value !== 'object' || value === null) return null;
-  const record = value as { email?: unknown; scopes?: unknown };
-  if (typeof record.email !== 'string' || record.email.length === 0) return null;
-  const scopes = Array.isArray(record.scopes)
-    ? record.scopes.filter((scope): scope is string => typeof scope === 'string')
-    : [];
-  return { email: record.email, scopes };
+const EMAIL_SHAPE = /^[^@\s]+@[^@\s]+$/;
+
+/**
+ * Parses the plain-text email response.
+ *
+ * Exactly one non-empty line, and it must look like an email address. Two lines is `malformed`, not
+ * "take the first" — a metadata response that contains two identities is a response nobody should act
+ * on.
+ */
+export function parseServiceAccountEmail(text: string): { ok: true; email: string } | { ok: false; reason: 'empty' | 'malformed'; detail: string } {
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+
+  if (lines.length === 0) {
+    return { ok: false, reason: 'empty', detail: 'The metadata server returned no service account email.' };
+  }
+  if (lines.length > 1) {
+    return {
+      ok: false,
+      reason: 'malformed',
+      detail: `Expected one email, found ${lines.length} lines.`,
+    };
+  }
+  const email = lines[0] as string;
+  if (!EMAIL_SHAPE.test(email)) {
+    return { ok: false, reason: 'malformed', detail: `"${email}" is not an email address.` };
+  }
+  return { ok: true, email };
+}
+
+export function parseScopes(text: string): readonly string[] {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
 }
 
 /**
- * Verifies the VM's own attached service account.
+ * Verifies the VM's own attached service account, and only then its scopes.
  *
- * This is the check the previous review recorded as missing (N1.3): the guard proved the *rules*, not
- * *whose identity* they were protecting. A VM attached to the default compute account — which usually
- * carries `roles/editor` — would otherwise pass every other check.
+ * Order matters: comparing scopes before the identity would produce "scope-not-allowed" for a VM
+ * attached to the wrong account, which sends an operator looking at the wrong thing.
  */
 export function verifyAttachedIdentity(
-  raw: unknown,
+  probe: IdentityProbe,
   expect: IdentityExpectation,
 ): IdentityVerification {
-  if (raw === undefined || raw === null) {
-    return { ok: false, reason: 'unavailable', detail: 'No metadata response for the service accounts.' };
-  }
-  if (typeof raw !== 'object') {
-    return { ok: false, reason: 'malformed', detail: 'Service-account metadata was not an object.' };
+  if (!probe.email.ok) {
+    return { ok: false, reason: 'unavailable', detail: probe.email.error };
   }
 
-  const single = asIdentity(raw);
-  if (single) return checkIdentity(single, expect);
+  const parsed = parseServiceAccountEmail(probe.email.text);
+  if (!parsed.ok) return { ok: false, reason: parsed.reason, detail: parsed.detail };
 
-  // Map form: keys are emails, values are the identity objects.
-  const accounts = Object.values(raw as Record<string, unknown>)
-    .map((value) => asIdentity(value))
-    .filter((identity): identity is AttachedIdentity => identity !== null);
-
-  if (accounts.length === 0) {
-    return {
-      ok: false,
-      reason: 'no-account',
-      detail: 'The metadata response contained no service account. The VM may have no identity at all.',
-    };
-  }
-  if (accounts.length > 1) {
-    return {
-      ok: false,
-      reason: 'multiple-accounts',
-      detail: `Expected exactly one attached service account, found ${accounts.length}.`,
-    };
-  }
-
-  return checkIdentity(accounts[0] as AttachedIdentity, expect);
-}
-
-function checkIdentity(identity: AttachedIdentity, expect: IdentityExpectation): IdentityVerification {
-  if (identity.email !== expect.expectedEmail) {
+  if (parsed.email.toLowerCase() !== expect.expectedEmail.toLowerCase()) {
     return {
       ok: false,
       reason: 'unexpected-email',
       detail:
-        `The VM is attached to ${identity.email}, not ${expect.expectedEmail}. A VM on the default ` +
+        `The VM is attached to ${parsed.email}, not ${expect.expectedEmail}. A VM on the default ` +
         'compute account usually carries roles/editor.',
     };
   }
 
-  const unexpected = identity.scopes.filter((scope) => !expect.allowedScopes.includes(scope));
+  if (!probe.scopes.ok) {
+    return { ok: false, reason: 'scope-unavailable', detail: probe.scopes.error };
+  }
+
+  const scopes = parseScopes(probe.scopes.text);
+  const unexpected = scopes.filter((scope) => !expect.allowedScopes.includes(scope));
   if (unexpected.length > 0) {
     return {
       ok: false,
@@ -162,8 +186,22 @@ function checkIdentity(identity: AttachedIdentity, expect: IdentityExpectation):
     };
   }
 
-  return { ok: true, identity };
+  return { ok: true, identity: { email: parsed.email, scopes } };
 }
+
+/** The exact requests, so the code and the runbook cannot drift. */
+export const IDENTITY_ENDPOINTS = {
+  email: {
+    url: 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email',
+    headers: { 'Metadata-Flavor': 'Google' },
+    expect: 'text/plain, one line: the attached service account email',
+  },
+  scopes: {
+    url: 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/scopes',
+    headers: { 'Metadata-Flavor': 'Google' },
+    expect: 'text/plain, one scope per line; empty when the VM has no scopes',
+  },
+} as const;
 
 export type MetadataGuardReason =
   | 'supervisor-blocked'
@@ -186,9 +224,7 @@ export interface MetadataGuardInput {
    * The VM's own attached identity, as fetched by the supervisor. Required: the guard is about
    * *whose* credentials the block is protecting, and an unverified identity is not a pass.
    */
-  readonly identity:
-    | { readonly raw: unknown }
-    | { readonly error: string };
+  readonly identity: IdentityProbe;
   readonly expectIdentity: IdentityExpectation;
 }
 
@@ -205,14 +241,7 @@ export function evaluateMetadataGuard(input: MetadataGuardInput): MetadataGuardD
   }
 
   // 2. Whose identity are we protecting? A correct block around the wrong account is no protection.
-  const identity =
-    'error' in input.identity
-      ? ({
-          ok: false as const,
-          reason: 'unavailable' as const,
-          detail: input.identity.error,
-        } satisfies IdentityVerification)
-      : verifyAttachedIdentity(input.identity.raw, input.expectIdentity);
+  const identity = verifyAttachedIdentity(input.identity, input.expectIdentity);
   if (!identity.ok) {
     return {
       ok: false,

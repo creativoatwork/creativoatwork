@@ -13,6 +13,7 @@ import {
   evaluateMetadataGuard,
   requireMetadataGuard,
   type FirewallRules,
+  type IdentityProbe,
   type MetadataGuardInput,
   type MetadataProbe,
 } from '../src/index.ts';
@@ -23,13 +24,13 @@ const SCOPES = [
 ];
 const EXPECTED_EMAIL = 'dam-exp-vm@exp-project.iam.gserviceaccount.com';
 
-/** The map form of `/instance/service-accounts/?recursive=true`, as Google documents it. */
-const IDENTITY_RAW: unknown = {
-  [EXPECTED_EMAIL]: {
-    email: EXPECTED_EMAIL,
-    scopes: SCOPES,
-    aliases: ['default'],
-  },
+/**
+ * The documented plain-text responses. The email endpoint returns one line; the scopes endpoint returns
+ * one scope per line. Trailing newlines are included deliberately, because the metadata server sends them.
+ */
+const IDENTITY_PROBE: IdentityProbe = {
+  email: { ok: true, text: `${EXPECTED_EMAIL}\n` },
+  scopes: { ok: true, text: `${SCOPES.join('\n')}\n` },
 };
 
 const RULES: FirewallRules = {
@@ -52,7 +53,7 @@ function input(overrides: Partial<MetadataGuardInput> = {}): MetadataGuardInput 
     probes: probes(),
     supervisorProbe: { reachable: true, detail: 'supervisor fetched a token' },
     rules: RULES,
-    identity: { raw: IDENTITY_RAW },
+    identity: IDENTITY_PROBE,
     expectIdentity: { expectedEmail: EXPECTED_EMAIL, allowedScopes: SCOPES },
     ...overrides,
   };
@@ -159,71 +160,85 @@ describe('the supervisor refuses to start work', () => {
 });
 
 describe('the attached identity', () => {
-  function withIdentity(raw: unknown): MetadataGuardInput {
-    return input({ identity: { raw } });
+  function probe(email: string | null, scopes: string | null = `${SCOPES.join('\n')}\n`): IdentityProbe {
+    return {
+      email: email === null ? { ok: false, error: 'request failed' } : { ok: true, text: email },
+      scopes: scopes === null ? { ok: false, error: 'request failed' } : { ok: true, text: scopes },
+    };
   }
 
-  it('accepts the identity the design expects', () => {
+  it('accepts the documented one-line response, with its trailing newline', () => {
     const decision = evaluateMetadataGuard(input());
     expect(decision.ok).toBe(true);
   });
 
-  it('accepts the single-object form as well as the map form', () => {
-    const single = evaluateMetadataGuard(
-      withIdentity({ email: EXPECTED_EMAIL, scopes: SCOPES, aliases: ['default'] }),
+  it('accepts a response without a trailing newline', () => {
+    expect(evaluateMetadataGuard(input({ identity: probe(EXPECTED_EMAIL) })).ok).toBe(true);
+  });
+
+  it('refuses an empty response', () => {
+    const decision = evaluateMetadataGuard(input({ identity: probe('', '') }));
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) {
+      expect(decision.reason).toBe('identity-unverified');
+      expect(decision.detail).toContain('empty');
+    }
+  });
+
+  it('refuses a whitespace-only response', () => {
+    const decision = evaluateMetadataGuard(input({ identity: probe('   \n\n') }));
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) expect(decision.detail).toContain('empty');
+  });
+
+  it('refuses a response containing two identities rather than choosing one', () => {
+    const decision = evaluateMetadataGuard(
+      input({ identity: probe(`${EXPECTED_EMAIL}\nother@exp-project.iam.gserviceaccount.com\n`) }),
     );
-    expect(single.ok).toBe(true);
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) expect(decision.detail).toContain('malformed');
+  });
+
+  it('refuses a response that is not an email address', () => {
+    const decision = evaluateMetadataGuard(input({ identity: probe('not-an-email') }));
+    expect(decision.ok).toBe(false);
+    if (!decision.ok) expect(decision.detail).toContain('malformed');
   });
 
   it('refuses a VM attached to a different service account', () => {
     const decision = evaluateMetadataGuard(
-      withIdentity({
-        '123-compute@developer.gserviceaccount.com': {
-          email: '123-compute@developer.gserviceaccount.com',
-          scopes: SCOPES,
-        },
-      }),
+      input({ identity: probe('123456-compute@developer.gserviceaccount.com') }),
     );
     expect(decision.ok).toBe(false);
     if (!decision.ok) {
-      expect(decision.reason).toBe('identity-unverified');
       expect(decision.detail).toContain('unexpected-email');
+      expect(decision.detail).toContain('roles/editor');
     }
   });
 
+  it('compares the email case-insensitively, because the endpoint may normalise it', () => {
+    expect(evaluateMetadataGuard(input({ identity: probe(EXPECTED_EMAIL.toUpperCase()) })).ok).toBe(true);
+  });
+
   it('refuses when the metadata response is unavailable', () => {
-    const decision = evaluateMetadataGuard(input({ identity: { error: 'connection timed out' } }));
+    const decision = evaluateMetadataGuard(input({ identity: probe(null) }));
     expect(decision.ok).toBe(false);
     if (!decision.ok) expect(decision.detail).toContain('unavailable');
   });
 
-  it('refuses a response with no account, rather than assuming the expected one', () => {
-    const decision = evaluateMetadataGuard(withIdentity({}));
+  it('refuses when the scopes cannot be read, instead of assuming they are fine', () => {
+    const decision = evaluateMetadataGuard(input({ identity: probe(EXPECTED_EMAIL, null) }));
     expect(decision.ok).toBe(false);
-    if (!decision.ok) expect(decision.detail).toContain('no-account');
+    if (!decision.ok) expect(decision.detail).toContain('scope-unavailable');
   });
 
-  it('refuses more than one attached account', () => {
+  it('refuses a scope outside the design, which is how cloud-platform would be caught', () => {
     const decision = evaluateMetadataGuard(
-      withIdentity({
-        [EXPECTED_EMAIL]: { email: EXPECTED_EMAIL, scopes: SCOPES },
-        'other@exp-project.iam.gserviceaccount.com': {
-          email: 'other@exp-project.iam.gserviceaccount.com',
-          scopes: SCOPES,
-        },
-      }),
-    );
-    expect(decision.ok).toBe(false);
-    if (!decision.ok) expect(decision.detail).toContain('multiple-accounts');
-  });
-
-  it('refuses a scope the design does not allow, which is how cloud-platform would be caught', () => {
-    const decision = evaluateMetadataGuard(
-      withIdentity({
-        [EXPECTED_EMAIL]: {
-          email: EXPECTED_EMAIL,
-          scopes: [...SCOPES, 'https://www.googleapis.com/auth/cloud-platform'],
-        },
+      input({
+        identity: probe(
+          EXPECTED_EMAIL,
+          `${SCOPES.join('\n')}\nhttps://www.googleapis.com/auth/cloud-platform\n`,
+        ),
       }),
     );
     expect(decision.ok).toBe(false);
@@ -233,10 +248,16 @@ describe('the attached identity', () => {
     }
   });
 
-  it('refuses a malformed response instead of treating it as missing', () => {
-    const decision = evaluateMetadataGuard(withIdentity('not-an-object'));
+  it('accepts an empty scope list as least privilege', () => {
+    expect(evaluateMetadataGuard(input({ identity: probe(EXPECTED_EMAIL, '') })).ok).toBe(true);
+  });
+
+  it('reports the identity before the scopes when both are wrong', () => {
+    const decision = evaluateMetadataGuard(
+      input({ identity: probe('wrong@exp-project.iam.gserviceaccount.com', 'https://www.googleapis.com/auth/cloud-platform\n') }),
+    );
     expect(decision.ok).toBe(false);
-    if (!decision.ok) expect(decision.detail).toContain('malformed');
+    if (!decision.ok) expect(decision.detail).toContain('unexpected-email');
   });
 });
 

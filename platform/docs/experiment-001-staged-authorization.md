@@ -89,27 +89,28 @@ how a "test" silently becomes the production state.
 Implemented in `src/worker/metadata-guard.ts` as `verifyAttachedIdentity()`, and now a **required** input
 to the guard.
 
-**Response format.** The parser accepts both documented shapes and nothing else:
+**Endpoint.** The documented plain-text endpoint, not the JSON account list:
 
-```jsonc
-// GET /computeMetadata/v1/instance/service-accounts/?recursive=true
-{ "dam-exp-vm@exp.iam.gserviceaccount.com": {
-    "email": "dam-exp-vm@exp.iam.gserviceaccount.com",
-    "scopes": ["https://www.googleapis.com/auth/devstorage.read_write"],
-    "aliases": ["default"] } }
-
-// GET /computeMetadata/v1/instance/service-accounts/default/?recursive=true
-{ "email": "...", "scopes": ["..."], "aliases": ["default"] }
+```http
+GET http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email
+Metadata-Flavor: Google
+→ text/plain, one line: dam-exp-vm@exp-project.iam.gserviceaccount.com
 ```
+
+Scopes come from `…/service-accounts/default/scopes`, one per line. The earlier revision parsed
+`/service-accounts/?recursive=true`; that payload allows several identities and therefore requires the
+caller to decide what "the" identity is, which is the ambiguity this assertion exists to remove. Details,
+including the exact comparison and the empty/malformed behaviour, are in
+`docs/experiment-001-stage1-plan.md` §1.
 
 | Condition | Result |
 |---|---|
 | Attached identity is `dam-exp-vm@…` with only the allowed scopes | **passes** |
 | A different account (e.g. `<num>-compute@developer…`) | refuses, `unexpected-email`, and names the editor-account risk |
-| No account in the response | refuses, `no-account` — it does **not** assume the expected one |
-| More than one account | refuses, `multiple-accounts` |
+| Empty body | refuses, `empty` — it does **not** assume the expected one |
+| Two lines, or not an email | refuses, `malformed` |
 | Metadata unavailable / fetch errored | refuses, `unavailable` |
-| Response is not an object | refuses, `malformed`, so a format change cannot look like a missing account |
+| Scopes unreadable | refuses, `scope-unavailable` |
 | A scope outside the design (e.g. `cloud-platform`) | refuses, `scope-not-allowed` |
 
 **Status: implemented and unit-tested (10 tests). VM verification is pending Stage 2.** The parser's
