@@ -1,7 +1,8 @@
 # Experiment 001 — one application, one VM, measured
 
 **Status: prepared, not executed. Nothing in this document has been run.**
-**Awaiting §§14 operator approval.**
+**Awaiting §§14 operator approval.** The decision analysis behind A1–A15 — what each item enables, costs,
+risks and whether it is reversible — is in `docs/experiment-001-authorization.md`.
 
 The purpose is narrow: replace estimates with billed reality for the application-side footprint — one
 project, one VM, one disk, one lifecycle-managed NAT — and to prove the NAT lifecycle orderings that
@@ -81,9 +82,12 @@ Granted on `$EXP_PROJECT` for the duration, and only there:
 
 | Role | Scope | Never |
 |---|---|---|
-| `roles/logging.logWriter` | project | no `compute.*` |
-| `roles/monitoring.metricWriter` | project | no `iam.*` |
+| `roles/logging.logWriter` | project | no `compute.*`, no log reads |
 | `roles/storage.objectAdmin` | **on the checkpoint bucket only** | no project-wide storage |
+
+`roles/monitoring.metricWriter` was listed in an earlier draft and removed on review: the uptime metric
+this experiment reads is collected by the platform, not published by the guest, so the worker never needs
+to write it. See `docs/experiment-001-authorization.md` §1.1.
 
 **Forbidden everywhere in this project**, and worth grepping for afterwards:
 
@@ -482,7 +486,7 @@ Nothing below is ticked. Each item is a decision, not a step.
 - [ ] A2. I approve the billing cap: **$5.00**, with a $2 budget alert.
 - [ ] A3. I understand the idle floor is real: two disks start billing at S1, before anything runs.
 - [ ] A4. I approve granting myself the six roles in §4.1, on this project only, for the experiment's duration.
-- [ ] A5. I approve the worker service account having exactly the three roles in §4.2 and nothing else.
+- [ ] A5. I approve the worker service account having exactly the **two** roles in §4.2 and nothing else.
 - [ ] A6. I have read `docs/adr-002-agent-sandbox.md` and accept that **Unix permissions are not the
       sandbox**; this experiment validates permissions and NAT, not the final agent boundary.
 - [ ] A7. I accept that gVisor (G1–G8) is **not** part of this experiment and must be validated before

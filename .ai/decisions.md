@@ -6,6 +6,41 @@ Entries below marked _(reconstructed)_ were inferred from repository state and c
 
 ---
 
+## 2026-12-13 — Experiment 001 pre-authorization review
+
+**Decision.** Experiment 001 is recommended **GO, conditional on six conditions**, with the worker service
+account corrected from three IAM roles to two. NAT orphan recovery is designed as a pure, tested
+reconciler rather than a runbook paragraph.
+
+**The correction.** `roles/monitoring.metricWriter` was never needed: the uptime metric the experiment
+reads is collected by the platform, not published by the guest. A role added "because it was in the list"
+is how service accounts accumulate privilege, so it is removed and the plan updated.
+
+**Why the reconciler is code.** A supervisor cannot reliably audit its own omissions — the whole point of
+a cleanup mechanism is that it is independent of the component that failed to clean up. The rules that
+matter are negative: unlabelled resources are alerted, never deleted; an application not in the registry
+is alerted, never deleted; a scope-mismatched resource is skipped silently. A false keep costs a few
+dollars; a false delete costs an outage. Twenty tests pin that asymmetry.
+
+**Billing budgets are not caps, and the document now says so in those words.** The $5 is enforced by a
+two-hour scripted lifetime, a verifier that fails on leftover NAT, and project deletion — not by the
+budget alert, which is a tripwire. The cap is set at the *abandonment* figure (~$3.91 for 48 h) rather
+than the expected one (~$0.09), so forgetting cannot exceed it.
+
+**Scope, stated where the numbers are.** One project proves mechanisms in one project. It does not prove
+cross-application isolation, which needs two projects and T3–T7, and it does not prove the agent sandbox,
+which needs G1–G8. Both sentences sit next to the cost table so a reader cannot take the numbers without
+them.
+
+**Chromium.** Under gVisor, Playwright must pass `--no-sandbox`, which removes Chromium's own renderer
+containment. The consequence is a policy, not a footnote: **a DAM worker should not browse untrusted web
+content**, and an application that does requires an explicit operator acknowledgement recorded against it.
+
+**Verification.** `npm run verify` → 25 files, 837 tests, including twenty for the reconciler. Nothing
+provisioned; A1–A15, G1–G8, S1–S20 and T1–T10 all remain unticked.
+
+---
+
 ## 2026-12-13 — Network readiness is enforced in code; Unix permissions are not a sandbox
 
 **Decision.** Two things before any cloud spend. First, the supervisor refuses to report a worker ready

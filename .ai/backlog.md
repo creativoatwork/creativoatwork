@@ -16,6 +16,10 @@ M2 reviewed; M3-A specified; ADR-001 reviewed and corrected. Nothing provisioned
 - **Cloud NAT's cost for a stopped VM is undocumented.** Rather than guess, the gateway becomes part of
   the VM lifecycle (created on start, deleted on stop). That must be proven reliable in M3-B2; the
   fallback is ≈ $4.5/month per idle application.
+- **NAT orphan recovery is designed and unit-tested, but not running.** `planReconciliation` classifies
+  resources by ownership labels; during the experiment the operator runs it by hand. Cloud Scheduler +
+  control-plane endpoint is M3-B (≈ $0.10/month), so until then a resource left by a crash is found by a
+  person reading a list.
 - **Unix permissions are not an agent sandbox.** ADR-002 recommends gVisor (`runsc`) and lists eight
   acceptance items (G1–G8); none is done. Until they are, the filesystem checks in
   `platform/docs/m3b-security-acceptance.md` prove permissions, not isolation.

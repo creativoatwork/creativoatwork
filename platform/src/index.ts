@@ -330,6 +330,25 @@ export {
 } from './reliability/checkpoint.ts';
 
 export {
+  DEFAULT_RECONCILE_GRACE_MS,
+  OWNERSHIP_LABELS,
+  auditPlan,
+  classifyDeleteOutcome,
+  planReconciliation,
+  type AlertReason,
+  type AuditEntry,
+  type DeleteOutcome,
+  type KeepReason,
+  type ReconcileAction,
+  type ReconcileDecision,
+  type ReconcileOptions,
+  type ReconcilePlan,
+  type ReconcilableKind,
+  type ReconcilableResource,
+  type WorkerActivity,
+} from './reliability/reconcile.ts';
+
+export {
   DEFAULT_INTEGRATIONS,
   FIREBASE_INTEGRATION,
   GITHUB_INTEGRATION,
